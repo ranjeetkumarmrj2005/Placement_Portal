@@ -1,0 +1,59 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs & generated artifacts
+dist/
+build/
+.private-sourcemaps/
+*.js.map
+*.mjs.map
+*.css.map
+*.tsbuildinfo
+
+# Environment & local secrets (never commit real values)
+.env
+.env.*
+!.env.example
+
+# Database dumps, local DB files, backups & private keys
+*.dump
+*.bak
+*.backup
+*.sqlite
+*.sqlite3
+*.db
+pgdata/
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.jks
+
+# Local spreadsheets (may contain unredacted cohort exports)
+*.xlsx
+*.xls
+*.csv
+*.tsv
+
+# Tests, coverage & visual verification screenshots
+coverage/
+playwright-report/
+test-results/
+/screenshots/
+
+# Private local reference data (owner-supplied, never committed)
+local-data/
+
+# Logs & OS noise
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Editor / IDE caches
+.vscode/*
+!.vscode/extensions.json
+.idea/

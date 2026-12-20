@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lint, Typecheck, Unit, PG 18 Integration & Build
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: placemd_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_ephemeral_superuser_only
+        ports:
+          - 127.0.0.1:5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d placemd_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js (LTS)
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Build all workspaces
+        run: pnpm build
+
+      - name: Bootstrap least-privilege PostgreSQL 18 roles
+        env:
+          PGPASSWORD: ci_ephemeral_superuser_only
+        run: psql -h 127.0.0.1 -p 5433 -U postgres -d placemd_test -v ON_ERROR_STOP=1 -f scripts/db-init/01-roles.sql
+
+      - name: Live PostgreSQL 18 integration tests (fail-closed)
+        env:
+          TEST_MIGRATOR_DATABASE_URL: postgresql://portal_migrator:local_dev_migrator_only@127.0.0.1:5433/placemd_test
+          TEST_APP_DATABASE_URL: postgresql://portal_app:local_dev_app_only@127.0.0.1:5433/placemd_test
+          TEST_WORKER_DATABASE_URL: postgresql://portal_worker:local_dev_worker_only@127.0.0.1:5433/placemd_test
+          TEST_READONLY_DATABASE_URL: postgresql://portal_readonly_audit:local_dev_readonly_only@127.0.0.1:5433/placemd_test
+        run: pnpm test:integration
+
+      - name: Reset, migrate & seed isolated placemd_test for HTTP security suite
+        env:
+          PGPASSWORD: ci_ephemeral_superuser_only
+          MIGRATOR_DATABASE_URL: postgresql://portal_migrator:local_dev_migrator_only@127.0.0.1:5433/placemd_test
+          NODE_ENV: test
+          APP_MODE: demo
+        run: |
+          psql -h 127.0.0.1 -p 5433 -U postgres -d placemd_test -v ON_ERROR_STOP=1 -c "DROP SCHEMA IF EXISTS app CASCADE; DROP SCHEMA IF EXISTS pgboss CASCADE;"
+          pnpm --filter @placemd/db db:migrate
+          pnpm --filter @placemd/db db:seed
+
+      - name: Live HTTP + PostgreSQL 18 security verification (fail-closed)
+        env:
+          TEST_MIGRATOR_DATABASE_URL: postgresql://portal_migrator:local_dev_migrator_only@127.0.0.1:5433/placemd_test
+          TEST_APP_DATABASE_URL: postgresql://portal_app:local_dev_app_only@127.0.0.1:5433/placemd_test
+        run: pnpm test:security
+
+      - name: Verify production artifacts expose zero sourcemaps or dev auth
+        run: pnpm verify:artifacts

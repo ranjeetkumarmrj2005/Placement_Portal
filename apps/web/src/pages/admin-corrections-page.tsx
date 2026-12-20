@@ -1,0 +1,921 @@
+import {
+  CORRECTION_FIELD_META,
+  type ReviewerCorrectionItem,
+  type SessionResponse,
+} from '@placemd/contracts';
+import {
+  ClipboardList,
+  ExternalLink,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { PortalShell, type NavItem } from '../components/layout/portal-shell.js';
+import { Badge } from '../components/ui/badge.js';
+import { Button } from '../components/ui/button.js';
+import { Checkbox } from '../components/ui/checkbox.js';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../components/ui/dialog.js';
+import { AlertBanner } from '../components/ui/feedback.js';
+import { FormField } from '../components/ui/form-field.js';
+import { Input, Textarea } from '../components/ui/input.js';
+import { Separator } from '../components/ui/separator.js';
+import { EmptyState, LoadingState, UnavailableState } from '../components/ui/states.js';
+import { ApiClientError, portalApi } from '../lib/api.js';
+import { cn } from '../lib/utils.js';
+
+const ADMIN_NAV: NavItem[] = [
+  { id: 'corrections', label: 'Record Corrections', shortLabel: 'Reviews', icon: ClipboardList },
+];
+
+const IST_DATE_TIME = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: true,
+});
+
+function formatIst(iso: string | null): string {
+  if (!iso) return '—';
+  try {
+    return `${IST_DATE_TIME.format(new Date(iso))} IST`;
+  } catch {
+    return iso;
+  }
+}
+
+function formatVal(item: ReviewerCorrectionItem, val: string | null): string {
+  if (val === null || val === '') return 'Not recorded';
+  if (item.fieldName === 'has_active_backlog') return val === 'true' ? 'Yes' : 'No';
+  if (
+    item.fieldName === 'tenth_score' ||
+    item.fieldName === 'twelfth_score' ||
+    item.fieldName === 'ug_cgpa'
+  ) {
+    if (item.scoreScale === 'PERCENTAGE') return `${val}%`;
+    if (item.scoreScale === 'CGPA_10') return `${val} / 10`;
+    if (item.scoreScale === 'CGPA_4') return `${val} / 4`;
+  }
+  return val;
+}
+
+function statusBadge(status: ReviewerCorrectionItem['status']): {
+  label: string;
+  tone: 'info' | 'warning' | 'success' | 'danger';
+} {
+  switch (status) {
+    case 'SUBMITTED':
+      return { label: 'Pending Review', tone: 'info' };
+    case 'APPROVED_PENDING_REGISTER_SYNC':
+      return { label: 'Awaiting Register Update', tone: 'warning' };
+    case 'RECONCILED_WITH_REGISTER':
+      return { label: 'Updated in Register', tone: 'success' };
+    case 'REJECTED':
+      return { label: 'Rejected', tone: 'danger' };
+  }
+}
+
+function safeHttpsLink(raw: string | null): string | null {
+  if (!raw) return null;
+  return /^https:\/\//i.test(raw) ? raw : null;
+}
+
+type StatusFilter = 'ALL' | ReviewerCorrectionItem['status'];
+
+export function AdminCorrectionsPage() {
+  const [session, setSession] = useState<SessionResponse | null>(null);
+  const [items, setItems] = useState<ReviewerCorrectionItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<{ code: string; message: string } | null>(null);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
+  const [search, setSearch] = useState('');
+  const [banner, setBanner] = useState<{
+    tone: 'success' | 'info' | 'warning' | 'danger';
+    title: string;
+    message: string;
+  } | null>(null);
+
+  // Active review dialog state
+  const [selected, setSelected] = useState<ReviewerCorrectionItem | null>(null);
+  const [decisionMode, setDecisionMode] = useState<'APPROVE' | 'REJECT' | null>(null);
+  const [reviewReason, setReviewReason] = useState('');
+  const [ackStale, setAckStale] = useState(false);
+  const [confirmDecision, setConfirmDecision] = useState(false);
+
+  // Register writeback acknowledgement form
+  const [ackId, setAckId] = useState('');
+  const [ackRev, setAckRev] = useState('');
+
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const loadQueue = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const s = await portalApi.getSession();
+      setSession(s);
+      if (s.activeRoleContext !== 'ADMIN') {
+        setLoadError({
+          code: 'INSUFFICIENT_ROLE',
+          message:
+            'Academic record correction review currently requires an active Administrator session.',
+        });
+        return;
+      }
+      const list = await portalApi.listReviewCorrections();
+      setItems(list);
+    } catch (err) {
+      if (err instanceof ApiClientError) setLoadError({ code: err.code, message: err.message });
+      else {
+        setLoadError({
+          code: 'LOAD_FAILED',
+          message: 'Unable to load the correction review queue.',
+        });
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    async function init() {
+      try {
+        const s = await portalApi.getSession();
+        if (!active) return;
+        setSession(s);
+        if (s.activeRoleContext !== 'ADMIN') {
+          setLoadError({
+            code: 'INSUFFICIENT_ROLE',
+            message:
+              'Academic record correction review currently requires an active Administrator session.',
+          });
+          setLoading(false);
+          return;
+        }
+        const list = await portalApi.listReviewCorrections();
+        if (!active) return;
+        setItems(list);
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiClientError) setLoadError({ code: err.code, message: err.message });
+        else {
+          setLoadError({
+            code: 'LOAD_FAILED',
+            message: 'Unable to load the correction review queue.',
+          });
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+    void init();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const counts = useMemo(
+    () => ({
+      ALL: items.length,
+      SUBMITTED: items.filter((i) => i.status === 'SUBMITTED').length,
+      APPROVED_PENDING_REGISTER_SYNC: items.filter(
+        (i) => i.status === 'APPROVED_PENDING_REGISTER_SYNC',
+      ).length,
+      RECONCILED_WITH_REGISTER: items.filter((i) => i.status === 'RECONCILED_WITH_REGISTER')
+        .length,
+      REJECTED: items.filter((i) => i.status === 'REJECTED').length,
+    }),
+    [items],
+  );
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return items.filter((item) => {
+      if (statusFilter !== 'ALL' && item.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        item.studentRollNumber.toLowerCase().includes(q) ||
+        item.studentFullName.toLowerCase().includes(q) ||
+        (CORRECTION_FIELD_META[item.fieldName]?.label ?? item.fieldName).toLowerCase().includes(q)
+      );
+    });
+  }, [items, search, statusFilter]);
+
+  function formatRoleCount(count: number): string {
+    if (count === 0) return 'None';
+    return `${count} ${count === 1 ? 'role' : 'roles'}`;
+  }
+
+  function openItem(item: ReviewerCorrectionItem) {
+    setSelected(item);
+    setDecisionMode(null);
+    setReviewReason('');
+    setAckStale(false);
+    setConfirmDecision(false);
+    setAckId('');
+    setAckRev(String(item.currentRegisterRevision + 1));
+    setActionError(null);
+  }
+
+  async function submitDecision() {
+    if (!session || !selected || !decisionMode || busy) return;
+    if (reviewReason.trim().length < 10) {
+      setActionError('Provide a clear review reason (at least 10 characters).');
+      return;
+    }
+    if (!confirmDecision) {
+      setActionError('Confirm that you reviewed the old, current, and requested values.');
+      return;
+    }
+    if (decisionMode === 'APPROVE' && selected.isStaleSource && !ackStale) {
+      setActionError('Acknowledge the newer register revision before approving this request.');
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await portalApi.decideCorrection(
+        selected.id,
+        {
+          decision: decisionMode,
+          expectedVersion: selected.version,
+          reviewReason: reviewReason.trim(),
+          acknowledgeStaleSource: selected.isStaleSource && ackStale ? true : undefined,
+        },
+        session.csrfToken,
+      );
+      setSelected(null);
+      setBanner({
+        tone: decisionMode === 'APPROVE' ? 'warning' : 'info',
+        title:
+          decisionMode === 'APPROVE'
+            ? 'Approved — awaiting official register update'
+            : 'Correction request rejected',
+        message:
+          decisionMode === 'APPROVE'
+            ? 'This update is approved and queued for the official academic register. The student’s official record remains unchanged until the register update is confirmed.'
+            : 'The student can review your feedback privately. No official record was changed.',
+      });
+      await loadQueue();
+    } catch (err) {
+      setActionError(
+        err instanceof ApiClientError ? err.message : 'Unable to record your decision right now.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitAck() {
+    if (!session || !selected || !selected.writebackIdempotencyKey || busy) return;
+    const revNum = Number(ackRev);
+    if (!ackId.trim() || ackId.trim().length < 3) {
+      setActionError('Enter a valid register confirmation ID (at least 3 characters).');
+      return;
+    }
+    if (!Number.isInteger(revNum) || revNum <= selected.currentRegisterRevision) {
+      setActionError(
+        `Updated register revision must be greater than ${selected.currentRegisterRevision}.`,
+      );
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await portalApi.acknowledgeWriteback(
+        selected.id,
+        {
+          expectedVersion: selected.version,
+          writebackIdempotencyKey: selected.writebackIdempotencyKey,
+          ackId: ackId.trim(),
+          acknowledgedRegisterRev: revNum,
+        },
+        session.csrfToken,
+      );
+      setSelected(null);
+      setBanner({
+        tone: 'success',
+        title: 'Official register update confirmed',
+        message: `Updated the official record to revision ${revNum}. Earlier semester records, registration receipts, and approved drive rosters remain preserved.`,
+      });
+      await loadQueue();
+    } catch (err) {
+      setActionError(
+        err instanceof ApiClientError
+          ? err.message
+          : 'Unable to confirm the official register update.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const isSelfSelected = Boolean(
+    selected && session && selected.studentUserId === session.user.id,
+  );
+
+  return (
+    <PortalShell
+      role="admin"
+      roleLabel="Administrator"
+      userName={session?.user.fullName ?? 'Administrator'}
+      userSubtitle={session?.user.institutionalEmail ?? 'Authorized Reviewer'}
+      navItems={ADMIN_NAV}
+      activeNavId="corrections"
+      onSelectNav={() => undefined}
+      onSignOut={
+        session
+          ? () => {
+              void portalApi.logout(session.csrfToken).finally(() => window.location.assign('/'));
+            }
+          : undefined
+      }
+      pageTitle="Academic Record Corrections"
+      pageSubtitle="Review student correction requests and confirm updates with the official academic register"
+      headerActions={
+        <Button variant="secondary" size="sm" onClick={() => void loadQueue()}>
+          <RefreshCw className="h-4 w-4" aria-hidden="true" />
+          Refresh Queue
+        </Button>
+      }
+    >
+      {loading ? (
+        <div className="rounded-lg border border-civic-border-soft bg-white p-8">
+          <LoadingState label="Loading correction review queue..." />
+        </div>
+      ) : loadError ? (
+        <div className="rounded-lg border border-civic-border-soft bg-white p-8">
+          <UnavailableState
+            title="Reviewer access required"
+            description={loadError.message}
+            action={
+              <Button variant="primary" onClick={() => window.location.assign('/')}>
+                Go to Sign In
+              </Button>
+            }
+          />
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {banner ? (
+            <AlertBanner tone={banner.tone} title={banner.title}>
+              {banner.message}
+            </AlertBanner>
+          ) : null}
+
+          {/* Compact clickable KPI strip (full-width All Requests + balanced 2x2 grid on mobile) */}
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+            {(
+              [
+                { id: 'ALL', label: 'All Requests', count: counts.ALL },
+                { id: 'SUBMITTED', label: 'Pending Review', count: counts.SUBMITTED },
+                {
+                  id: 'APPROVED_PENDING_REGISTER_SYNC',
+                  label: 'Awaiting Update',
+                  count: counts.APPROVED_PENDING_REGISTER_SYNC,
+                },
+                {
+                  id: 'RECONCILED_WITH_REGISTER',
+                  label: 'Updated',
+                  count: counts.RECONCILED_WITH_REGISTER,
+                },
+                { id: 'REJECTED', label: 'Rejected', count: counts.REJECTED },
+              ] as const
+            ).map((tile) => {
+              const active = statusFilter === tile.id;
+              return (
+                <button
+                  key={tile.id}
+                  type="button"
+                  onClick={() => setStatusFilter(tile.id)}
+                  aria-pressed={active}
+                  className={cn(
+                    'rounded-lg border bg-white px-3.5 py-2.5 text-left transition-colors',
+                    tile.id === 'ALL' && 'col-span-2 flex items-center justify-between sm:col-span-1 sm:block',
+                    active
+                      ? 'border-civic-admin ring-1 ring-civic-admin/25'
+                      : 'border-civic-border-soft hover:border-civic-border',
+                  )}
+                >
+                  <p className="text-[11px] font-bold uppercase tracking-wide text-civic-subtle-text">
+                    {tile.label}
+                  </p>
+                  <p
+                    className={cn(
+                      'font-bold text-civic-ink tabular-nums',
+                      tile.id === 'ALL' ? 'text-xl sm:mt-0.5' : 'mt-0.5 text-xl',
+                    )}
+                  >
+                    {tile.count}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          <section className="rounded-lg border border-civic-border-soft bg-white">
+            <div className="flex flex-col gap-3 border-b border-civic-border-soft px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="relative w-full sm:max-w-xs">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-civic-subtle-text"
+                  aria-hidden="true"
+                />
+                <Input
+                  aria-label="Search correction requests"
+                  placeholder="Search roll number, name, or field"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  className="pl-8"
+                />
+              </div>
+              <p className="text-xs font-medium text-civic-subtle-text tabular-nums">
+                Showing {filtered.length} of {items.length}{' '}
+                {items.length === 1 ? 'request' : 'requests'} · Pending oldest first
+              </p>
+            </div>
+
+            {filtered.length === 0 ? (
+              <div className="p-8">
+                <EmptyState
+                  title="No matching correction requests"
+                  description="Try clearing your search or selecting another status filter."
+                />
+              </div>
+            ) : (
+              <>
+                {/* Desktop dense table */}
+                <div className="hidden overflow-x-auto lg:block">
+                  <table className="w-full border-collapse text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-civic-border-soft bg-civic-surface-subtle text-[11.5px] font-bold uppercase tracking-wide text-civic-subtle-text">
+                        <th className="px-4 py-2.5">Student</th>
+                        <th className="px-4 py-2.5">Field</th>
+                        <th className="px-4 py-2.5">Before → Requested</th>
+                        <th className="px-4 py-2.5">Impacted Drives</th>
+                        <th className="px-4 py-2.5">Status</th>
+                        <th className="px-4 py-2.5">Submitted</th>
+                        <th className="px-4 py-2.5 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-civic-border-hairline">
+                      {filtered.map((item) => {
+                        const st = statusBadge(item.status);
+                        return (
+                          <tr key={item.id} className="hover:bg-civic-surface-subtle/60">
+                            <td className="px-4 py-3">
+                              <p className="font-semibold text-civic-ink">{item.studentFullName}</p>
+                              <p className="font-mono text-[12px] text-civic-subtle-text">
+                                {item.studentRollNumber} · {item.programmeBranch}
+                              </p>
+                            </td>
+                            <td className="px-4 py-3 font-medium text-civic-ink">
+                              {CORRECTION_FIELD_META[item.fieldName]?.label ?? item.fieldName}
+                              {item.semesterNumber ? ` (Sem ${item.semesterNumber})` : ''}
+                            </td>
+                            <td className="px-4 py-3 tabular-nums">
+                              <span className="text-civic-muted">
+                                {formatVal(
+                                  item,
+                                  item.status === 'RECONCILED_WITH_REGISTER'
+                                    ? item.currentValueSnapshot
+                                    : item.currentLiveValue,
+                                )}
+                              </span>
+                              <span className="mx-1.5 text-civic-subtle-text">→</span>
+                              <span className="font-bold text-civic-ink">
+                                {formatVal(item, item.proposedValue)}
+                              </span>
+                              {item.isStaleSource ? (
+                                <div className="mt-1">
+                                  <Badge tone="warning">Record Updated</Badge>
+                                </div>
+                              ) : null}
+                            </td>
+                            <td className="px-4 py-3 text-xs text-civic-muted">
+                              {formatRoleCount(item.impactedDrives.length)}
+                            </td>
+                            <td className="px-4 py-3">
+                              <Badge tone={st.tone}>{st.label}</Badge>
+                            </td>
+                            <td className="px-4 py-3 font-mono text-[12px] text-civic-muted tabular-nums">
+                              {formatIst(item.createdAt)}
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              <Button
+                                size="sm"
+                                variant={item.status === 'SUBMITTED' ? 'primary' : 'secondary'}
+                                className="whitespace-nowrap"
+                                onClick={() => openItem(item)}
+                              >
+                                {item.status === 'SUBMITTED'
+                                  ? 'Review'
+                                  : item.status === 'APPROVED_PENDING_REGISTER_SYNC'
+                                    ? 'Confirm Update'
+                                    : 'View'}
+                              </Button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Mobile & tablet stacked cards */}
+                <div className="divide-y divide-civic-border-hairline lg:hidden">
+                  {filtered.map((item) => {
+                    const st = statusBadge(item.status);
+                    return (
+                      <div key={item.id} className="space-y-2.5 p-4">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="font-semibold text-civic-ink">{item.studentFullName}</p>
+                            <p className="font-mono text-[12px] text-civic-subtle-text">
+                              {item.studentRollNumber} · {item.programmeBranch}
+                            </p>
+                          </div>
+                          <Badge tone={st.tone}>{st.label}</Badge>
+                        </div>
+                        <p className="text-sm text-civic-ink">
+                          <strong>{CORRECTION_FIELD_META[item.fieldName]?.label}</strong>
+                          {item.semesterNumber ? ` (Sem ${item.semesterNumber})` : ''}:{' '}
+                          <span className="text-civic-muted">
+                            {formatVal(
+                              item,
+                              item.status === 'RECONCILED_WITH_REGISTER'
+                                ? item.currentValueSnapshot
+                                : item.currentLiveValue,
+                            )}
+                          </span>{' '}
+                          →{' '}
+                          <strong className="tabular-nums">
+                            {formatVal(item, item.proposedValue)}
+                          </strong>
+                        </p>
+                        {item.isStaleSource ? (
+                          <Badge tone="warning">Official Record Updated Since Request</Badge>
+                        ) : null}
+                        <p className="text-xs text-civic-subtle-text">
+                          Impacted roles:{' '}
+                          <span className="font-medium text-civic-muted">
+                            {formatRoleCount(item.impactedDrives.length)}
+                          </span>
+                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <span className="font-mono text-[11px] text-civic-subtle-text tabular-nums">
+                            {formatIst(item.createdAt)}
+                          </span>
+                          <Button
+                            size="sm"
+                            variant={item.status === 'SUBMITTED' ? 'primary' : 'secondary'}
+                            className="whitespace-nowrap"
+                            onClick={() => openItem(item)}
+                          >
+                            {item.status === 'SUBMITTED'
+                              ? 'Review'
+                              : item.status === 'APPROVED_PENDING_REGISTER_SYNC'
+                                ? 'Confirm Update'
+                                : 'View'}
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </section>
+
+          {/* Review & Register Sync Dialog */}
+          <Dialog open={Boolean(selected)} onOpenChange={(o) => !o && !busy && setSelected(null)}>
+            <DialogContent className="flex max-h-[calc(100dvh-2rem)] max-w-2xl flex-col overflow-hidden p-5 sm:p-6">
+              {selected ? (
+                <>
+                  <DialogHeader>
+                    <DialogTitle>
+                      {CORRECTION_FIELD_META[selected.fieldName]?.label}
+                      {selected.semesterNumber ? ` (Sem ${selected.semesterNumber})` : ''} —{' '}
+                      {selected.studentRollNumber}
+                    </DialogTitle>
+                    <DialogDescription>
+                      {selected.studentFullName} · Season {selected.seasonCode}
+                    </DialogDescription>
+                  </DialogHeader>
+
+                  <div className="mt-2 min-h-0 flex-1 space-y-4 overflow-y-auto py-1 pr-1">
+                    {actionError ? (
+                      <AlertBanner tone="danger" title="Action blocked">
+                        {actionError}
+                      </AlertBanner>
+                    ) : null}
+
+                    {isSelfSelected ? (
+                      <AlertBanner tone="danger" title="Self-review restricted">
+                        You cannot approve, reject, or confirm a correction affecting your own
+                        record.
+                      </AlertBanner>
+                    ) : null}
+
+                    {selected.isStaleSource ? (
+                      <AlertBanner tone="warning" title="Official record updated since request">
+                        This request referenced Revision {selected.sourceRegisterRevision}, but the
+                        current official record is at Revision {selected.currentRegisterRevision}.
+                        Compare carefully before deciding.
+                      </AlertBanner>
+                    ) : null}
+
+                    {/* 3-Column Value Comparison */}
+                    <div className="grid gap-3 rounded-md border border-civic-border-soft bg-civic-surface-subtle p-3.5 text-sm sm:grid-cols-3">
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-wide text-civic-subtle-text">
+                          At Request (Rev {selected.sourceRegisterRevision})
+                        </p>
+                        <p className="mt-1 font-medium text-civic-muted tabular-nums">
+                          {formatVal(selected, selected.currentValueSnapshot)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-wide text-civic-subtle-text">
+                          Current Live (Rev {selected.currentRegisterRevision})
+                        </p>
+                        <p className="mt-1 font-semibold text-civic-ink tabular-nums">
+                          {formatVal(selected, selected.currentLiveValue)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-wide text-civic-subtle-text">
+                          Requested Value
+                        </p>
+                        <p className="mt-1 font-bold text-civic-sapphire-dark tabular-nums">
+                          {formatVal(selected, selected.proposedValue)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 text-sm">
+                      <p>
+                        <strong className="font-semibold text-civic-ink">Student reason:</strong>{' '}
+                        {selected.reason}
+                      </p>
+                      {selected.evidenceRef ? (
+                        <p className="text-xs text-civic-muted">
+                          <strong className="font-semibold text-civic-ink">Supporting ref:</strong>{' '}
+                          {safeHttpsLink(selected.evidenceRef) ? (
+                            <a
+                              href={safeHttpsLink(selected.evidenceRef)!}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-civic-sapphire-dark underline"
+                            >
+                              <span>Open link</span>
+                              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                            </a>
+                          ) : (
+                            <span className="font-mono">{selected.evidenceRef}</span>
+                          )}
+                        </p>
+                      ) : null}
+                    </div>
+
+                    {/* Read-only impacted drives notice */}
+                    <div className="rounded-md border border-civic-border-soft bg-white p-3">
+                      <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-civic-subtle-text">
+                        <ShieldAlert className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
+                        Impacted Drives &amp; Roles (Informational Only)
+                      </div>
+                      {selected.impactedDrives.length === 0 ? (
+                        <p className="mt-1.5 text-xs text-civic-muted">
+                          No active drive rosters or applications currently reference this student.
+                        </p>
+                      ) : (
+                        <ul className="mt-2 space-y-1 text-xs text-civic-ink-secondary">
+                          {selected.impactedDrives.map((d) => (
+                            <li key={d.roleCode} className="flex justify-between gap-2">
+                              <span>
+                                <strong>{d.companyName}</strong> — {d.roleTitle}
+                              </span>
+                              <span className="font-mono text-civic-subtle-text">{d.roleCode}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      <p className="mt-2 text-[11px] text-civic-subtle-text">
+                        Approving or confirming this correction will not automatically alter drive
+                        rosters, eligibility decisions, or submitted applications.
+                      </p>
+                    </div>
+
+                    {/* Decision controls for SUBMITTED */}
+                    {selected.status === 'SUBMITTED' && !isSelfSelected ? (
+                      <>
+                        <Separator />
+                        <div className="space-y-3">
+                          <div
+                            role="group"
+                            aria-label="Review decision"
+                            className="grid gap-2 sm:grid-cols-2"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={decisionMode === 'APPROVE'}
+                              onClick={() => {
+                                setDecisionMode('APPROVE');
+                                setActionError(null);
+                              }}
+                              className={cn(
+                                'rounded-md border px-3.5 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-civic-sapphire',
+                                decisionMode === 'APPROVE'
+                                  ? 'border-civic-sapphire bg-sky-50/80 ring-1 ring-civic-sapphire/30'
+                                  : 'border-civic-border-soft bg-white hover:border-civic-border',
+                              )}
+                            >
+                              <p className="text-sm font-semibold text-civic-ink">
+                                Approve Correction
+                              </p>
+                              <p className="text-[11.5px] text-civic-muted">
+                                Queues update for official register confirmation
+                              </p>
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={decisionMode === 'REJECT'}
+                              onClick={() => {
+                                setDecisionMode('REJECT');
+                                setActionError(null);
+                              }}
+                              className={cn(
+                                'rounded-md border px-3.5 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700',
+                                decisionMode === 'REJECT'
+                                  ? 'border-red-600 bg-red-50/80 ring-1 ring-red-600/25'
+                                  : 'border-civic-border-soft bg-white hover:border-civic-border',
+                              )}
+                            >
+                              <p className="text-sm font-semibold text-civic-ink">
+                                Reject Request
+                              </p>
+                              <p className="text-[11.5px] text-civic-muted">
+                                Leaves the official record unchanged
+                              </p>
+                            </button>
+                          </div>
+
+                          {decisionMode ? (
+                            <div className="space-y-3 rounded-md border border-civic-border-soft bg-civic-surface-subtle p-3.5">
+                              <FormField
+                                id="rev-reason"
+                                label="Review Reason (Shown to Student)"
+                                required
+                                hint="Explain clearly why the request is approved or rejected."
+                              >
+                                <Textarea
+                                  rows={3}
+                                  maxLength={1000}
+                                  value={reviewReason}
+                                  onChange={(e) => setReviewReason(e.target.value)}
+                                  placeholder="Verified against official grade sheet / document mismatch..."
+                                />
+                              </FormField>
+
+                              {decisionMode === 'APPROVE' && selected.isStaleSource ? (
+                                <label className="flex items-start gap-2.5 text-xs text-civic-ink">
+                                  <Checkbox
+                                    checked={ackStale}
+                                    onCheckedChange={(c) => setAckStale(c === true)}
+                                    className="mt-0.5"
+                                  />
+                                  <span>
+                                    I reviewed the newer official value (Rev{' '}
+                                    {selected.currentRegisterRevision}) and still want to queue this
+                                    update for official register confirmation.
+                                  </span>
+                                </label>
+                              ) : null}
+
+                              <label className="flex items-start gap-2.5 text-xs text-civic-ink">
+                                <Checkbox
+                                  checked={confirmDecision}
+                                  onCheckedChange={(c) => setConfirmDecision(c === true)}
+                                  className="mt-0.5"
+                                />
+                                <span>
+                                  I confirm this decision is based on verified records. Approval
+                                  queues this update for official register confirmation without
+                                  altering historical records.
+                                </span>
+                              </label>
+                            </div>
+                          ) : null}
+                        </div>
+                      </>
+                    ) : null}
+
+                    {/* Register confirmation form for APPROVED_PENDING_REGISTER_SYNC */}
+                    {selected.status === 'APPROVED_PENDING_REGISTER_SYNC' && !isSelfSelected ? (
+                      <>
+                        <Separator />
+                        <div className="space-y-3 rounded-md border border-status-warning-border bg-status-warning-bg/35 p-3.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-xs font-bold uppercase tracking-wide text-status-warning-fg">
+                              Confirm Official Register Update
+                            </p>
+                            <Badge tone="warning">Awaiting Update</Badge>
+                          </div>
+                          <p className="break-all font-mono text-[11.5px] text-civic-ink">
+                            Register Reference: {selected.writebackIdempotencyKey}
+                          </p>
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <FormField
+                              id="wb-ack-id"
+                              label="Register Confirmation ID"
+                              required
+                            >
+                              <Input
+                                value={ackId}
+                                placeholder="e.g. REG-CONF-2026-041"
+                                onChange={(e) => setAckId(e.target.value)}
+                              />
+                            </FormField>
+                            <FormField
+                              id="wb-ack-rev"
+                              label="Updated Register Revision"
+                              required
+                              hint={`Must exceed Rev ${selected.currentRegisterRevision}`}
+                            >
+                              <Input
+                                type="number"
+                                min={selected.currentRegisterRevision + 1}
+                                value={ackRev}
+                                onChange={(e) => setAckRev(e.target.value)}
+                              />
+                            </FormField>
+                          </div>
+                        </div>
+                      </>
+                    ) : null}
+
+                    {/* Terminal summary */}
+                    {(selected.status === 'RECONCILED_WITH_REGISTER' ||
+                      selected.status === 'REJECTED') &&
+                    selected.reviewReason ? (
+                      <div className="rounded-md border border-civic-border-soft bg-civic-surface-subtle p-3 text-xs">
+                        <p className="font-semibold text-civic-ink">
+                          Decision by {selected.reviewedByLabel ?? 'Authorized Reviewer'} ·{' '}
+                          {formatIst(selected.reviewedAt)}
+                        </p>
+                        <p className="mt-1 text-civic-ink-secondary">{selected.reviewReason}</p>
+                        {selected.ackId ? (
+                          <p className="mt-1.5 font-mono text-[11px] text-status-success-fg">
+                            Confirmed Ref {selected.ackId} · Register Rev{' '}
+                            {selected.acknowledgedRegisterRev}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <DialogFooter className="mt-4 shrink-0 flex-col-reverse gap-2 sm:mt-6 sm:flex-row">
+                    <Button variant="secondary" disabled={busy} onClick={() => setSelected(null)}>
+                      Close
+                    </Button>
+                    {selected.status === 'SUBMITTED' && decisionMode && !isSelfSelected ? (
+                      <Button
+                        variant={decisionMode === 'APPROVE' ? 'primary' : 'destructive'}
+                        loading={busy}
+                        disabled={busy}
+                        onClick={() => void submitDecision()}
+                      >
+                        {decisionMode === 'APPROVE' ? 'Confirm Approval' : 'Confirm Rejection'}
+                      </Button>
+                    ) : null}
+                    {selected.status === 'APPROVED_PENDING_REGISTER_SYNC' && !isSelfSelected ? (
+                      <Button
+                        variant="primary"
+                        loading={busy}
+                        disabled={busy}
+                        onClick={() => void submitAck()}
+                      >
+                        Confirm Register Update
+                      </Button>
+                    ) : null}
+                  </DialogFooter>
+                </>
+              ) : null}
+            </DialogContent>
+          </Dialog>
+        </div>
+      )}
+    </PortalShell>
+  );
+}

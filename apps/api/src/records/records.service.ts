@@ -1,0 +1,1477 @@
+import { createHash } from 'node:crypto';
+import { HttpStatus, Inject, Injectable } from '@nestjs/common';
+import {
+  AcknowledgeWritebackSchema,
+  canonicalizeCorrectionPayload,
+  ReviewCorrectionDecisionSchema,
+  SubmitCorrectionRequestSchema,
+  validateCorrectionFieldValue,
+  type CorrectionFieldName,
+  type CorrectionRequestItem,
+  type ReviewerCorrectionItem,
+  type StudentRecordsView,
+} from '@placemd/contracts';
+import {
+  academicCorrectionRequests,
+  academicSemesterRecords,
+  and,
+  applications,
+  asc,
+  auditEvents,
+  desc,
+  driveRoles,
+  drives,
+  eq,
+  inArray,
+  isNull,
+  placementSeasons,
+  rosterEntries,
+  seasonMemberships,
+  sql,
+  studentProfiles,
+  userRoleAssignments,
+  users,
+  verifiedOffers,
+  writebackRecords,
+  type DatabaseClient,
+} from '@placemd/db';
+import type { RequestAuthContext } from '../auth/decorators.js';
+import { AccessError } from '../auth/errors.js';
+import { DB_CLIENT_TOKEN } from '../tokens.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertUuid(value: string, code: string, message: string): void {
+  if (!UUID_RE.test(value)) {
+    throw new AccessError(HttpStatus.BAD_REQUEST, code, message);
+  }
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function extractPgCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const direct = (err as { code?: unknown }).code;
+  if (typeof direct === 'string') return direct;
+  const cause = (err as { cause?: { code?: unknown } }).cause;
+  return typeof cause?.code === 'string' ? cause.code : undefined;
+}
+
+type TxDb = Parameters<Parameters<DatabaseClient['db']['transaction']>[0]>[0];
+
+function readCurrentFieldValue(params: {
+  fieldName: CorrectionFieldName;
+  semesterNumber: number | null;
+  userFullName: string;
+  membershipBranch: string;
+  profile: typeof studentProfiles.$inferSelect | undefined;
+  semRows: Array<typeof academicSemesterRecords.$inferSelect>;
+}): string | null {
+  const { fieldName, semesterNumber, userFullName, membershipBranch, profile, semRows } = params;
+  switch (fieldName) {
+    case 'full_name':
+      return userFullName || null;
+    case 'programme_branch':
+      return membershipBranch || null;
+    case 'semester_cgpa': {
+      const match = semRows
+        .filter((s) => s.semesterNumber === semesterNumber)
+        .sort((a, b) => b.registerRevision - a.registerRevision)[0];
+      return match ? match.cgpaValue : null;
+    }
+    case 'has_active_backlog':
+      return profile?.hasActiveBacklog === null || profile?.hasActiveBacklog === undefined
+        ? null
+        : String(profile.hasActiveBacklog);
+    case 'tenth_score':
+      return profile?.tenthScore ?? null;
+    case 'twelfth_score':
+      return profile?.twelfthScore ?? null;
+    case 'ug_cgpa':
+      return profile?.ugCgpa ?? null;
+    case 'personal_email':
+      return profile?.personalEmail ?? null;
+    case 'contact_number':
+      return profile?.contactNumber ?? null;
+  }
+}
+
+@Injectable()
+export class RecordsService {
+  constructor(
+    @Inject(DB_CLIENT_TOKEN) private readonly dbClient: DatabaseClient | null,
+  ) {}
+
+  private requireDb(): DatabaseClient {
+    if (!this.dbClient) {
+      throw new AccessError(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'DATABASE_UNAVAILABLE',
+        'Academic records service is temporarily unavailable.',
+      );
+    }
+    return this.dbClient;
+  }
+
+  private async assertActiveStudentSeasonGrantInTx(
+    tx: TxDb,
+    actor: RequestAuthContext,
+    seasonId: string,
+    requestId?: string,
+  ): Promise<void> {
+    if (actor.activeRoleContext !== 'STUDENT') {
+      throw new AccessError(
+        HttpStatus.FORBIDDEN,
+        'INSUFFICIENT_ROLE',
+        'Switch to your Student context to view or request academic corrections.',
+      );
+    }
+
+    const [grant] = await tx
+      .select({ id: userRoleAssignments.id })
+      .from(userRoleAssignments)
+      .where(
+        and(
+          eq(userRoleAssignments.userId, actor.userId),
+          eq(userRoleAssignments.seasonId, seasonId),
+          eq(userRoleAssignments.role, 'STUDENT'),
+          isNull(userRoleAssignments.revokedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!grant) {
+      await tx.insert(auditEvents).values({
+        seasonId,
+        actorUserId: actor.userId,
+        actingRoleContext: actor.activeRoleContext,
+        targetStudentUserId: actor.userId,
+        entityType: 'placement_season',
+        entityId: seasonId,
+        action: 'CROSS_SEASON_ACCESS_DENIED',
+        reason: 'Student lacks active season role grant for academic records.',
+        requestId,
+      });
+      throw new AccessError(
+        HttpStatus.FORBIDDEN,
+        'CROSS_SEASON_ACCESS_FORBIDDEN',
+        'You do not have access to this placement season.',
+      );
+    }
+  }
+
+  private async assertActiveAdminInTx(
+    tx: TxDb,
+    actor: RequestAuthContext,
+  ): Promise<void> {
+    if (actor.activeRoleContext !== 'ADMIN') {
+      throw new AccessError(
+        HttpStatus.FORBIDDEN,
+        'INSUFFICIENT_ROLE',
+        'Academic correction review requires an active Administrator context.',
+      );
+    }
+
+    const [grant] = await tx
+      .select({ id: userRoleAssignments.id })
+      .from(userRoleAssignments)
+      .where(
+        and(
+          eq(userRoleAssignments.userId, actor.userId),
+          isNull(userRoleAssignments.seasonId),
+          eq(userRoleAssignments.role, 'ADMIN'),
+          isNull(userRoleAssignments.revokedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!grant) {
+      throw new AccessError(
+        HttpStatus.FORBIDDEN,
+        'ROLE_GRANT_REVOKED',
+        'Active Administrator authorization is required.',
+      );
+    }
+  }
+
+  private async getImpactedDrives(
+    dbOrTx: DatabaseClient['db'] | TxDb,
+    membershipId: string,
+  ): Promise<
+    Array<{
+      driveCode: string;
+      companyName: string;
+      roleCode: string;
+      roleTitle: string;
+      linkType: 'ROSTER' | 'APPLICATION' | 'ROSTER_AND_APPLICATION';
+    }>
+  > {
+    const rosterRows = await dbOrTx
+      .select({
+        driveCode: drives.driveCode,
+        companyName: drives.companyName,
+        roleCode: driveRoles.roleCode,
+        roleTitle: driveRoles.title,
+      })
+      .from(rosterEntries)
+      .innerJoin(driveRoles, eq(driveRoles.id, rosterEntries.driveRoleId))
+      .innerJoin(drives, eq(drives.id, driveRoles.driveId))
+      .where(eq(rosterEntries.seasonMembershipId, membershipId));
+
+    const appRows = await dbOrTx
+      .select({
+        driveCode: drives.driveCode,
+        companyName: drives.companyName,
+        roleCode: driveRoles.roleCode,
+        roleTitle: driveRoles.title,
+      })
+      .from(applications)
+      .innerJoin(driveRoles, eq(driveRoles.id, applications.driveRoleId))
+      .innerJoin(drives, eq(drives.id, driveRoles.driveId))
+      .where(eq(applications.seasonMembershipId, membershipId));
+
+    const map = new Map<
+      string,
+      {
+        driveCode: string;
+        companyName: string;
+        roleCode: string;
+        roleTitle: string;
+        hasRoster: boolean;
+        hasApp: boolean;
+      }
+    >();
+
+    for (const r of rosterRows) {
+      const existing = map.get(r.roleCode);
+      if (existing) existing.hasRoster = true;
+      else map.set(r.roleCode, { ...r, hasRoster: true, hasApp: false });
+    }
+    for (const a of appRows) {
+      const existing = map.get(a.roleCode);
+      if (existing) existing.hasApp = true;
+      else map.set(a.roleCode, { ...a, hasRoster: false, hasApp: true });
+    }
+
+    return Array.from(map.values())
+      .sort((a, b) => a.roleCode.localeCompare(b.roleCode))
+      .map((item) => ({
+        driveCode: item.driveCode,
+        companyName: item.companyName,
+        roleCode: item.roleCode,
+        roleTitle: item.roleTitle,
+        linkType:
+          item.hasRoster && item.hasApp
+            ? 'ROSTER_AND_APPLICATION'
+            : item.hasRoster
+              ? 'ROSTER'
+              : 'APPLICATION',
+      }));
+  }
+
+  private async toCorrectionItem(
+    dbOrTx: DatabaseClient['db'] | TxDb,
+    row: typeof academicCorrectionRequests.$inferSelect,
+    reviewerNameById: Map<string, string>,
+    writebackById: Map<string, typeof writebackRecords.$inferSelect>,
+  ): Promise<CorrectionRequestItem> {
+    const wb = row.writebackId ? writebackById.get(row.writebackId) : undefined;
+    const reviewerLabel = row.reviewedByUserId
+      ? reviewerNameById.get(row.reviewedByUserId) ?? 'Authorized T&P Reviewer'
+      : null;
+
+    return {
+      id: row.id,
+      seasonId: row.seasonId,
+      fieldName: row.fieldName as CorrectionFieldName,
+      semesterNumber: row.semesterNumber ?? null,
+      scoreScale: row.scoreScale ?? null,
+      sourceRegisterRevision: row.sourceRegisterRevision,
+      currentValueSnapshot: row.currentValueSnapshot ?? null,
+      proposedValue: row.proposedValue,
+      reason: row.reason,
+      evidenceRef: row.evidenceRef ?? null,
+      status: row.status,
+      reviewedByLabel: reviewerLabel,
+      reviewReason: row.reviewReason ?? null,
+      reviewedAt: row.reviewedAt ? row.reviewedAt.toISOString() : null,
+      writebackIdempotencyKey: wb?.writebackIdempotencyKey ?? null,
+      writebackStatus: wb?.status ?? null,
+      ackId: wb?.ackId ?? null,
+      acknowledgedRegisterRev:
+        row.registerRevisionAcked ?? wb?.acknowledgedRegisterRev ?? null,
+      acknowledgedAt: wb?.acknowledgedAt ? wb.acknowledgedAt.toISOString() : null,
+      version: row.version,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    };
+  }
+
+  async getStudentRecordsView(
+    actor: RequestAuthContext,
+    seasonId: string,
+    requestId?: string,
+  ): Promise<StudentRecordsView> {
+    assertUuid(seasonId, 'INVALID_SEASON_ID', 'Invalid placement season identifier.');
+    const { db } = this.requireDb();
+
+    return db.transaction(async (tx) => {
+      await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
+
+      const [season] = await tx
+        .select()
+        .from(placementSeasons)
+        .where(eq(placementSeasons.id, seasonId))
+        .limit(1);
+      if (!season) {
+        throw new AccessError(
+          HttpStatus.NOT_FOUND,
+          'SEASON_NOT_FOUND',
+          'Placement season was not found.',
+        );
+      }
+
+      const [membership] = await tx
+        .select()
+        .from(seasonMemberships)
+        .where(
+          and(
+            eq(seasonMemberships.seasonId, seasonId),
+            eq(seasonMemberships.userId, actor.userId),
+          ),
+        )
+        .limit(1);
+
+      const seasonSummary = {
+        id: season.id,
+        code: season.code,
+        name: season.name,
+        status: season.status,
+      };
+
+      if (!membership) {
+        return {
+          season: seasonSummary,
+          cohortStatus: 'NOT_IN_COHORT',
+          academic: null,
+          verifiedOffers: [],
+          corrections: [],
+        };
+      }
+
+      const [userRow] = await tx
+        .select({
+          fullName: users.fullName,
+          institutionalEmail: users.institutionalEmail,
+        })
+        .from(users)
+        .where(eq(users.id, actor.userId))
+        .limit(1);
+
+      const [profile] = await tx
+        .select()
+        .from(studentProfiles)
+        .where(eq(studentProfiles.seasonMembershipId, membership.id))
+        .limit(1);
+
+      const semRows = await tx
+        .select()
+        .from(academicSemesterRecords)
+        .where(eq(academicSemesterRecords.seasonMembershipId, membership.id))
+        .orderBy(
+          desc(academicSemesterRecords.semesterNumber),
+          desc(academicSemesterRecords.registerRevision),
+        );
+
+      const latestSem = semRows.find((s) => s.isLatest) ?? semRows[0] ?? null;
+
+      const offers = await tx
+        .select()
+        .from(verifiedOffers)
+        .where(
+          and(
+            eq(verifiedOffers.seasonId, seasonId),
+            eq(verifiedOffers.seasonMembershipId, membership.id),
+          ),
+        )
+        .orderBy(desc(verifiedOffers.verifiedAt));
+
+      const corrRows = await tx
+        .select()
+        .from(academicCorrectionRequests)
+        .where(
+          and(
+            eq(academicCorrectionRequests.seasonId, seasonId),
+            eq(academicCorrectionRequests.seasonMembershipId, membership.id),
+          ),
+        )
+        .orderBy(desc(academicCorrectionRequests.createdAt));
+
+      const reviewerIds = Array.from(
+        new Set(corrRows.map((c) => c.reviewedByUserId).filter((x): x is string => Boolean(x))),
+      );
+      const reviewerNameById = new Map<string, string>();
+      if (reviewerIds.length > 0) {
+        const revUsers = await tx
+          .select({ id: users.id, fullName: users.fullName })
+          .from(users)
+          .where(inArray(users.id, reviewerIds));
+        for (const ru of revUsers) reviewerNameById.set(ru.id, ru.fullName);
+      }
+
+      const wbIds = Array.from(
+        new Set(corrRows.map((c) => c.writebackId).filter((x): x is string => Boolean(x))),
+      );
+      const writebackById = new Map<string, typeof writebackRecords.$inferSelect>();
+      if (wbIds.length > 0) {
+        const wbs = await tx
+          .select()
+          .from(writebackRecords)
+          .where(inArray(writebackRecords.id, wbIds));
+        for (const wb of wbs) writebackById.set(wb.id, wb);
+      }
+
+      const corrections: CorrectionRequestItem[] = [];
+      for (const c of corrRows) {
+        corrections.push(await this.toCorrectionItem(tx, c, reviewerNameById, writebackById));
+      }
+
+      return {
+        season: seasonSummary,
+        cohortStatus: 'PRELOADED',
+        academic: {
+          membershipId: membership.id,
+          fullName: userRow?.fullName ?? '',
+          rollNumber: membership.rollNumber,
+          institutionalEmail: userRow?.institutionalEmail ?? '',
+          programmeType: membership.programmeType,
+          programmeBranch: membership.programmeBranch,
+          latestCgpa: latestSem?.cgpaValue ?? null,
+          latestSemesterNumber: latestSem?.semesterNumber ?? null,
+          semesterHistory: semRows.map((s) => ({
+            programmeType: s.programmeType,
+            semesterNumber: s.semesterNumber,
+            cgpaValue: s.cgpaValue,
+            isLatest: s.isLatest,
+            registerRevision: s.registerRevision,
+            verifiedAt: s.verifiedAt.toISOString(),
+          })),
+          hasActiveBacklog: profile?.hasActiveBacklog ?? null,
+          tenthPassingYear: profile?.tenthPassingYear ?? null,
+          tenthScore: profile?.tenthScore ?? null,
+          tenthScoreScale: profile?.tenthScoreScale ?? null,
+          tenthBoard: profile?.tenthBoard ?? null,
+          twelfthPassingYear: profile?.twelfthPassingYear ?? null,
+          twelfthScore: profile?.twelfthScore ?? null,
+          twelfthScoreScale: profile?.twelfthScoreScale ?? null,
+          twelfthBoard: profile?.twelfthBoard ?? null,
+          ugBranch: profile?.ugBranch ?? null,
+          ugPassingYear: profile?.ugPassingYear ?? null,
+          ugInstitutionName: profile?.ugInstitutionName ?? null,
+          ugCgpa: profile?.ugCgpa ?? null,
+          ugScoreScale: profile?.ugScoreScale ?? null,
+          postUgWorkExperience: profile?.postUgWorkExperience ?? null,
+          academicGaps: profile?.academicGaps ?? null,
+          personalEmail: profile?.personalEmail ?? null,
+          contactNumber: profile?.contactNumber ?? null,
+          bonafideStatus: profile?.bonafideStatus ?? 'NOT_SUBMITTED',
+          bonafideVerifiedAt: profile?.bonafideVerifiedAt
+            ? profile.bonafideVerifiedAt.toISOString()
+            : null,
+          registerRevision: profile?.registerRevision ?? 0,
+          lastSyncedAt: profile?.lastSyncedAt ? profile.lastSyncedAt.toISOString() : null,
+          registrationStatus: membership.registrationStatus,
+        },
+        // Raw verified offer facts only — ZERO PlaceD policy columns returned
+        verifiedOffers: offers.map((o) => ({
+          id: o.id,
+          offerCode: o.offerCode,
+          companyName: o.companyName,
+          jobType: o.jobType,
+          isPrefinalPpo: o.isPrefinalPpo,
+          offerOrigin: o.offerOrigin,
+          annualCtcInr: o.annualCtcInr ?? null,
+          monthlyStipendInr: o.monthlyStipendInr ?? null,
+          verificationStatus: o.verificationStatus,
+          verifiedAt: o.verifiedAt.toISOString(),
+          driveCancelledReviewFlag: o.driveCancelledReviewFlag,
+        })),
+        corrections,
+      };
+    });
+  }
+
+  async submitCorrectionRequest(
+    actor: RequestAuthContext,
+    seasonId: string,
+    rawBody: unknown,
+    requestId?: string,
+  ): Promise<{ item: CorrectionRequestItem; idempotentReplay: boolean }> {
+    assertUuid(seasonId, 'INVALID_SEASON_ID', 'Invalid placement season identifier.');
+
+    const parsed = SubmitCorrectionRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AccessError(
+        HttpStatus.BAD_REQUEST,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message ?? 'Please review the highlighted correction fields.',
+      );
+    }
+    const dto = parsed.data;
+    const { db } = this.requireDb();
+
+    return db.transaction(async (tx) => {
+      await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
+
+      const memRes = await tx.execute<typeof seasonMemberships.$inferSelect>(
+        sql`SELECT * FROM "app"."season_memberships"
+            WHERE "season_id" = ${seasonId} AND "user_id" = ${actor.userId}
+            FOR UPDATE`,
+      );
+      const mem = memRes.rows[0];
+      if (!mem) {
+        throw new AccessError(
+          HttpStatus.FORBIDDEN,
+          'NOT_IN_COHORT',
+          'Your account is not listed on the verified cohort for this season.',
+        );
+      }
+
+      // Note: pg raw query returns snake_case column names
+      const rawMem = mem as unknown as {
+        id: string;
+        programme_type: 'B_TECH' | 'M_TECH';
+        programme_branch: string;
+      };
+
+      const validated = validateCorrectionFieldValue({
+        fieldName: dto.fieldName,
+        proposedValue: dto.proposedValue,
+        programmeType: rawMem.programme_type,
+        semesterNumber: dto.semesterNumber ?? null,
+        scoreScale: dto.scoreScale ?? null,
+      });
+      if (!validated.ok) {
+        throw new AccessError(HttpStatus.BAD_REQUEST, 'VALIDATION_ERROR', validated.message);
+      }
+
+      const payloadSha256 = sha256Hex(
+        canonicalizeCorrectionPayload({
+          seasonId,
+          userId: actor.userId,
+          fieldName: dto.fieldName,
+          semesterNumber: validated.normalizedSemesterNumber,
+          scoreScale: validated.normalizedScoreScale,
+          proposedValue: validated.normalizedValue,
+          reason: dto.reason,
+          evidenceRef: dto.evidenceRef,
+        }),
+      );
+
+      // Idempotency lookup BEFORE checking open duplicates
+      const [existingIdem] = await tx
+        .select()
+        .from(academicCorrectionRequests)
+        .where(
+          and(
+            eq(academicCorrectionRequests.seasonMembershipId, rawMem.id),
+            eq(academicCorrectionRequests.idempotencyKey, dto.idempotencyKey),
+          ),
+        )
+        .limit(1);
+
+      if (existingIdem) {
+        if (existingIdem.payloadSha256 === payloadSha256) {
+          const item = await this.toCorrectionItem(tx, existingIdem, new Map(), new Map());
+          return { item, idempotentReplay: true };
+        }
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'IDEMPOTENCY_CONFLICT',
+          'This submission reference was already used for a different correction request.',
+        );
+      }
+
+      const [userRow] = await tx
+        .select({ fullName: users.fullName })
+        .from(users)
+        .where(eq(users.id, actor.userId))
+        .limit(1);
+
+      const [profile] = await tx
+        .select()
+        .from(studentProfiles)
+        .where(eq(studentProfiles.seasonMembershipId, rawMem.id))
+        .limit(1);
+
+      const semRows = await tx
+        .select()
+        .from(academicSemesterRecords)
+        .where(eq(academicSemesterRecords.seasonMembershipId, rawMem.id));
+
+      const currentValueSnapshot = readCurrentFieldValue({
+        fieldName: dto.fieldName,
+        semesterNumber: validated.normalizedSemesterNumber,
+        userFullName: userRow?.fullName ?? '',
+        membershipBranch: rawMem.programme_branch,
+        profile,
+        semRows,
+      });
+
+      if (currentValueSnapshot !== null && currentValueSnapshot === validated.normalizedValue) {
+        throw new AccessError(
+          HttpStatus.BAD_REQUEST,
+          'NO_CHANGE_REQUESTED',
+          'The requested value matches the current recorded value.',
+        );
+      }
+
+      // Check duplicate open SUBMITTED request cleanly via SAVEPOINT so outer tx stays healthy
+      let inserted: typeof academicCorrectionRequests.$inferSelect | undefined;
+      try {
+        await tx.execute(sql`SAVEPOINT sp_insert_correction`);
+        const [row] = await tx
+          .insert(academicCorrectionRequests)
+          .values({
+            seasonId,
+            seasonMembershipId: rawMem.id,
+            requestedByUserId: actor.userId,
+            fieldName: dto.fieldName,
+            semesterNumber: validated.normalizedSemesterNumber,
+            scoreScale: validated.normalizedScoreScale,
+            sourceRegisterRevision: profile?.registerRevision ?? 0,
+            currentValueSnapshot,
+            proposedValue: validated.normalizedValue,
+            reason: dto.reason,
+            evidenceRef: dto.evidenceRef,
+            idempotencyKey: dto.idempotencyKey,
+            payloadSha256,
+            status: 'SUBMITTED',
+          })
+          .returning();
+        await tx.execute(sql`RELEASE SAVEPOINT sp_insert_correction`);
+        inserted = row;
+      } catch (err) {
+        await tx.execute(sql`ROLLBACK TO SAVEPOINT sp_insert_correction`);
+        if (extractPgCode(err) === '23505') {
+          throw new AccessError(
+            HttpStatus.CONFLICT,
+            'DUPLICATE_OPEN_REQUEST',
+            'You already have an active correction request for this field (pending review or awaiting register update).',
+          );
+        }
+        throw err;
+      }
+
+      if (!inserted) {
+        throw new AccessError(
+          HttpStatus.INTERNAL_SERVER_ERROR,
+          'INSERT_FAILED',
+          'Unable to record your correction request.',
+        );
+      }
+
+      await tx.insert(auditEvents).values({
+        seasonId,
+        actorUserId: actor.userId,
+        actingRoleContext: 'STUDENT',
+        targetStudentUserId: actor.userId,
+        entityType: 'academic_correction_request',
+        entityId: inserted.id,
+        action: 'ACADEMIC_CORRECTION_REQUESTED',
+        metadataRedacted: {
+          field_name: dto.fieldName,
+          semester_number: validated.normalizedSemesterNumber,
+          score_scale: validated.normalizedScoreScale,
+          source_register_revision: profile?.registerRevision ?? 0,
+          has_evidence_ref: Boolean(dto.evidenceRef),
+        },
+        requestId,
+      });
+
+      const item = await this.toCorrectionItem(tx, inserted, new Map(), new Map());
+      return { item, idempotentReplay: false };
+    });
+  }
+
+  async listReviewQueue(
+    actor: RequestAuthContext,
+    filters: { seasonId?: string; status?: string },
+  ): Promise<ReviewerCorrectionItem[]> {
+    const { db } = this.requireDb();
+    await db.transaction(async (tx) => {
+      await this.assertActiveAdminInTx(tx, actor);
+    });
+
+    const conditions = [];
+    if (filters.seasonId) {
+      assertUuid(filters.seasonId, 'INVALID_SEASON_ID', 'Invalid season identifier.');
+      conditions.push(eq(academicCorrectionRequests.seasonId, filters.seasonId));
+    }
+    if (
+      filters.status &&
+      ['SUBMITTED', 'APPROVED_PENDING_REGISTER_SYNC', 'RECONCILED_WITH_REGISTER', 'REJECTED'].includes(
+        filters.status,
+      )
+    ) {
+      conditions.push(
+        eq(
+          academicCorrectionRequests.status,
+          filters.status as
+            | 'SUBMITTED'
+            | 'APPROVED_PENDING_REGISTER_SYNC'
+            | 'RECONCILED_WITH_REGISTER'
+            | 'REJECTED',
+        ),
+      );
+    }
+
+    const rows = await db
+      .select()
+      .from(academicCorrectionRequests)
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .orderBy(asc(academicCorrectionRequests.createdAt));
+
+    if (rows.length === 0) return [];
+
+    const membershipIds = Array.from(new Set(rows.map((r) => r.seasonMembershipId)));
+    const seasonIds = Array.from(new Set(rows.map((r) => r.seasonId)));
+    const wbIds = Array.from(
+      new Set(rows.map((r) => r.writebackId).filter((x): x is string => Boolean(x))),
+    );
+
+    const memberships = await db
+      .select()
+      .from(seasonMemberships)
+      .where(inArray(seasonMemberships.id, membershipIds));
+    const membershipById = new Map(memberships.map((m) => [m.id, m]));
+
+    const seasons = await db
+      .select({ id: placementSeasons.id, code: placementSeasons.code })
+      .from(placementSeasons)
+      .where(inArray(placementSeasons.id, seasonIds));
+    const seasonCodeById = new Map(seasons.map((s) => [s.id, s.code]));
+
+    const userIds = Array.from(
+      new Set([
+        ...memberships.map((m) => m.userId),
+        ...rows.map((r) => r.reviewedByUserId).filter((x): x is string => Boolean(x)),
+      ]),
+    );
+    const userRows = await db
+      .select({ id: users.id, fullName: users.fullName })
+      .from(users)
+      .where(inArray(users.id, userIds));
+    const userNameById = new Map(userRows.map((u) => [u.id, u.fullName]));
+
+    const profiles = await db
+      .select()
+      .from(studentProfiles)
+      .where(inArray(studentProfiles.seasonMembershipId, membershipIds));
+    const profileByMemId = new Map(profiles.map((p) => [p.seasonMembershipId, p]));
+
+    const semRows = await db
+      .select()
+      .from(academicSemesterRecords)
+      .where(inArray(academicSemesterRecords.seasonMembershipId, membershipIds));
+    const semByMemId = new Map<string, Array<typeof academicSemesterRecords.$inferSelect>>();
+    for (const sr of semRows) {
+      const list = semByMemId.get(sr.seasonMembershipId) ?? [];
+      list.push(sr);
+      semByMemId.set(sr.seasonMembershipId, list);
+    }
+
+    const wbById = new Map<string, typeof writebackRecords.$inferSelect>();
+    if (wbIds.length > 0) {
+      const wbs = await db
+        .select()
+        .from(writebackRecords)
+        .where(inArray(writebackRecords.id, wbIds));
+      for (const wb of wbs) wbById.set(wb.id, wb);
+    }
+
+    const impactedCache = new Map<
+      string,
+      Awaited<ReturnType<RecordsService['getImpactedDrives']>>
+    >();
+    const items: ReviewerCorrectionItem[] = [];
+    for (const row of rows) {
+      const mem = membershipById.get(row.seasonMembershipId);
+      if (!mem) continue;
+      const profile = profileByMemId.get(mem.id);
+      const currentRegisterRevision = profile?.registerRevision ?? 0;
+      const studentName = userNameById.get(mem.userId) ?? '';
+      const currentLiveValue = readCurrentFieldValue({
+        fieldName: row.fieldName as CorrectionFieldName,
+        semesterNumber: row.semesterNumber ?? null,
+        userFullName: studentName,
+        membershipBranch: mem.programmeBranch,
+        profile,
+        semRows: semByMemId.get(mem.id) ?? [],
+      });
+
+      let impacted = impactedCache.get(mem.id);
+      if (!impacted) {
+        impacted = await this.getImpactedDrives(db, mem.id);
+        impactedCache.set(mem.id, impacted);
+      }
+
+      const base = await this.toCorrectionItem(db, row, userNameById, wbById);
+      items.push({
+        ...base,
+        seasonCode: seasonCodeById.get(row.seasonId) ?? '',
+        studentUserId: mem.userId,
+        studentRollNumber: mem.rollNumber,
+        studentFullName: studentName,
+        programmeType: mem.programmeType,
+        programmeBranch: mem.programmeBranch,
+        currentLiveValue,
+        currentRegisterRevision,
+        isStaleSource:
+          row.status !== 'RECONCILED_WITH_REGISTER' &&
+          row.status !== 'REJECTED' &&
+          currentRegisterRevision > row.sourceRegisterRevision,
+        impactedDrives: impacted,
+      });
+    }
+
+    // Order pending review first, then awaiting register sync, then terminal — oldest first within each group
+    const statusRank: Record<string, number> = {
+      SUBMITTED: 0,
+      APPROVED_PENDING_REGISTER_SYNC: 1,
+      RECONCILED_WITH_REGISTER: 2,
+      REJECTED: 3,
+    };
+    return items.sort((a, b) => {
+      const rankDiff = (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9);
+      if (rankDiff !== 0) return rankDiff;
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+  }
+
+  async decideCorrection(
+    actor: RequestAuthContext,
+    correctionId: string,
+    rawBody: unknown,
+    requestId?: string,
+  ): Promise<ReviewerCorrectionItem> {
+    assertUuid(correctionId, 'INVALID_CORRECTION_ID', 'Invalid correction request identifier.');
+    const parsed = ReviewCorrectionDecisionSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AccessError(
+        HttpStatus.BAD_REQUEST,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message ?? 'Invalid review decision payload.',
+      );
+    }
+    const dto = parsed.data;
+    const { db } = this.requireDb();
+
+    return db.transaction(async (tx) => {
+      await this.assertActiveAdminInTx(tx, actor);
+
+      const lockedRes = await tx.execute<{ id: string }>(
+        sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
+      );
+      if (!lockedRes.rows[0]) {
+        throw new AccessError(
+          HttpStatus.NOT_FOUND,
+          'CORRECTION_NOT_FOUND',
+          'Correction request was not found.',
+        );
+      }
+
+      const [corr] = await tx
+        .select()
+        .from(academicCorrectionRequests)
+        .where(eq(academicCorrectionRequests.id, correctionId))
+        .limit(1);
+      if (!corr) {
+        throw new AccessError(HttpStatus.NOT_FOUND, 'CORRECTION_NOT_FOUND', 'Correction request was not found.');
+      }
+
+      const [mem] = await tx
+        .select()
+        .from(seasonMemberships)
+        .where(eq(seasonMemberships.id, corr.seasonMembershipId))
+        .limit(1);
+      if (!mem) {
+        throw new AccessError(HttpStatus.NOT_FOUND, 'RECORD_NOT_FOUND', 'Student membership not found.');
+      }
+
+      // CONFIRMED hard ban: reviewer may NEVER decide their own correction request
+      if (actor.userId === mem.userId || actor.userId === corr.requestedByUserId) {
+        await tx.insert(auditEvents).values({
+          seasonId: corr.seasonId,
+          actorUserId: actor.userId,
+          actingRoleContext: actor.activeRoleContext,
+          targetStudentUserId: mem.userId,
+          entityType: 'academic_correction_request',
+          entityId: corr.id,
+          action: 'SELF_ACTION_DENIED',
+          reason: 'Reviewer attempted to decide own academic correction request.',
+          requestId,
+        });
+        throw new AccessError(
+          HttpStatus.FORBIDDEN,
+          'SELF_ACTION_FORBIDDEN',
+          'You cannot review or approve a correction request for your own record.',
+        );
+      }
+
+      if (corr.status !== 'SUBMITTED') {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'CORRECTION_ALREADY_DECIDED',
+          'This correction request has already been reviewed.',
+        );
+      }
+
+      if (corr.version !== dto.expectedVersion) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'VERSION_CONFLICT',
+          'This request was updated in another session. Reload the queue before deciding.',
+        );
+      }
+
+      await tx.execute(
+        sql`SELECT "season_membership_id" FROM "app"."student_profiles" WHERE "season_membership_id" = ${mem.id} FOR UPDATE`,
+      );
+      const [profile] = await tx
+        .select()
+        .from(studentProfiles)
+        .where(eq(studentProfiles.seasonMembershipId, mem.id))
+        .limit(1);
+
+      const currentRegisterRevision = profile?.registerRevision ?? 0;
+      const isStale = currentRegisterRevision > corr.sourceRegisterRevision;
+      if (dto.decision === 'APPROVE' && isStale && !dto.acknowledgeStaleSource) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'STALE_SOURCE_REVISION',
+          'A newer authoritative record revision exists since this request was submitted. Review the latest value and confirm before approving.',
+        );
+      }
+
+      const clockRes = await tx.execute<{ effective_at: Date }>(
+        sql`SELECT clock_timestamp() AS effective_at`,
+      );
+      const effectiveAt = new Date(clockRes.rows[0]?.effective_at ?? new Date());
+      const impacted = await this.getImpactedDrives(tx, mem.id);
+
+      let writebackId: string | null = null;
+      const nextStatus =
+        dto.decision === 'APPROVE'
+          ? ('APPROVED_PENDING_REGISTER_SYNC' as const)
+          : ('REJECTED' as const);
+
+      if (dto.decision === 'APPROVE') {
+        const wbKey = `WB-CORR-${corr.id}`;
+        await tx
+          .insert(writebackRecords)
+          .values({
+            writebackIdempotencyKey: wbKey,
+            seasonId: corr.seasonId,
+            seasonMembershipId: mem.id,
+            entityType: 'ACADEMIC_CORRECTION',
+            entityId: corr.id,
+            payloadDelta: {
+              field_name: corr.fieldName,
+              semester_number: corr.semesterNumber,
+              score_scale: corr.scoreScale,
+              proposed_value: corr.proposedValue,
+              source_register_revision: corr.sourceRegisterRevision,
+            },
+            evidenceRef: corr.evidenceRef,
+            verifiedByUserId: actor.userId,
+            verifiedAt: effectiveAt,
+            expectedRegisterRev: currentRegisterRevision,
+            status: 'PENDING_WRITEBACK',
+          })
+          .onConflictDoNothing({ target: writebackRecords.writebackIdempotencyKey });
+
+        const [wb] = await tx
+          .select()
+          .from(writebackRecords)
+          .where(eq(writebackRecords.writebackIdempotencyKey, wbKey))
+          .limit(1);
+        writebackId = wb?.id ?? null;
+      }
+
+      const [updated] = await tx
+        .update(academicCorrectionRequests)
+        .set({
+          status: nextStatus,
+          reviewedByUserId: actor.userId,
+          reviewReason: dto.reviewReason,
+          reviewedAt: effectiveAt,
+          writebackId,
+          version: corr.version + 1,
+          updatedAt: effectiveAt,
+        })
+        .where(eq(academicCorrectionRequests.id, corr.id))
+        .returning();
+
+      await tx.insert(auditEvents).values({
+        seasonId: corr.seasonId,
+        actorUserId: actor.userId,
+        actingRoleContext: 'ADMIN',
+        targetStudentUserId: mem.userId,
+        entityType: 'academic_correction_request',
+        entityId: corr.id,
+        action:
+          dto.decision === 'APPROVE'
+            ? 'ACADEMIC_CORRECTION_APPROVED_PENDING_SYNC'
+            : 'ACADEMIC_CORRECTION_REJECTED',
+        reason: dto.reviewReason,
+        metadataRedacted: {
+          field_name: corr.fieldName,
+          stale_source_acknowledged: Boolean(isStale && dto.acknowledgeStaleSource),
+          source_register_revision: corr.sourceRegisterRevision,
+          register_revision_at_decision: currentRegisterRevision,
+          impacted_role_codes: impacted.map((d) => d.roleCode),
+        },
+        requestId,
+      });
+
+      const queueRows = await this.buildSingleReviewerItem(tx, updated!, mem, profile);
+      return queueRows;
+    });
+  }
+
+  async acknowledgeWriteback(
+    actor: RequestAuthContext,
+    correctionId: string,
+    rawBody: unknown,
+    requestId?: string,
+  ): Promise<{ item: ReviewerCorrectionItem; idempotentReplay: boolean }> {
+    assertUuid(correctionId, 'INVALID_CORRECTION_ID', 'Invalid correction request identifier.');
+    const parsed = AcknowledgeWritebackSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AccessError(
+        HttpStatus.BAD_REQUEST,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message ?? 'Invalid register acknowledgement payload.',
+      );
+    }
+    const dto = parsed.data;
+    const { db } = this.requireDb();
+
+    return db.transaction(async (tx) => {
+      await this.assertActiveAdminInTx(tx, actor);
+
+      await tx.execute(
+        sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
+      );
+      const [corr] = await tx
+        .select()
+        .from(academicCorrectionRequests)
+        .where(eq(academicCorrectionRequests.id, correctionId))
+        .limit(1);
+      if (!corr) {
+        throw new AccessError(HttpStatus.NOT_FOUND, 'CORRECTION_NOT_FOUND', 'Correction request was not found.');
+      }
+
+      const [mem] = await tx
+        .select()
+        .from(seasonMemberships)
+        .where(eq(seasonMemberships.id, corr.seasonMembershipId))
+        .limit(1);
+      if (!mem) {
+        throw new AccessError(HttpStatus.NOT_FOUND, 'RECORD_NOT_FOUND', 'Student membership not found.');
+      }
+
+      if (actor.userId === mem.userId || actor.userId === corr.requestedByUserId) {
+        await tx.insert(auditEvents).values({
+          seasonId: corr.seasonId,
+          actorUserId: actor.userId,
+          actingRoleContext: 'ADMIN',
+          targetStudentUserId: mem.userId,
+          entityType: 'academic_correction_request',
+          entityId: corr.id,
+          action: 'SELF_ACTION_DENIED',
+          reason: 'Reviewer attempted to acknowledge own academic correction writeback.',
+          requestId,
+        });
+        throw new AccessError(
+          HttpStatus.FORBIDDEN,
+          'SELF_ACTION_FORBIDDEN',
+          'You cannot reconcile a correction affecting your own record.',
+        );
+      }
+
+      if (!corr.writebackId) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'INVALID_STATE',
+          'No pending register writeback exists for this correction request.',
+        );
+      }
+
+      await tx.execute(
+        sql`SELECT "id" FROM "app"."writeback_records" WHERE "id" = ${corr.writebackId} FOR UPDATE`,
+      );
+      const [wb] = await tx
+        .select()
+        .from(writebackRecords)
+        .where(eq(writebackRecords.id, corr.writebackId))
+        .limit(1);
+      if (!wb) {
+        throw new AccessError(HttpStatus.NOT_FOUND, 'WRITEBACK_NOT_FOUND', 'Writeback envelope missing.');
+      }
+
+      if (wb.writebackIdempotencyKey !== dto.writebackIdempotencyKey) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'WRITEBACK_KEY_MISMATCH',
+          'The supplied register reference key does not match this approved correction.',
+        );
+      }
+
+      // Bind acknowledgement strictly to this correction, student membership, and season
+      if (
+        wb.entityType !== 'ACADEMIC_CORRECTION' ||
+        wb.entityId !== corr.id ||
+        wb.seasonMembershipId !== mem.id ||
+        wb.seasonId !== corr.seasonId
+      ) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'WRITEBACK_BINDING_MISMATCH',
+          'The register update reference does not belong to this correction request.',
+        );
+      }
+
+      // Idempotent acknowledgement replay
+      if (corr.status === 'RECONCILED_WITH_REGISTER') {
+        if (
+          wb.ackId === dto.ackId &&
+          wb.acknowledgedRegisterRev === dto.acknowledgedRegisterRev
+        ) {
+          const [profile] = await tx
+            .select()
+            .from(studentProfiles)
+            .where(eq(studentProfiles.seasonMembershipId, mem.id))
+            .limit(1);
+          return {
+            item: await this.buildSingleReviewerItem(tx, corr, mem, profile),
+            idempotentReplay: true,
+          };
+        }
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'ACK_CONFLICT',
+          'This correction was already confirmed with a different reference or revision.',
+        );
+      }
+
+      if (corr.status !== 'APPROVED_PENDING_REGISTER_SYNC') {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'INVALID_STATE',
+          'Only approved corrections awaiting register confirmation can be updated.',
+        );
+      }
+      if (wb.status !== 'PENDING_WRITEBACK' && wb.status !== 'DISPATCHED_UNACKNOWLEDGED') {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'INVALID_WRITEBACK_STATUS',
+          'This register update is flagged or blocked and cannot be confirmed automatically.',
+        );
+      }
+
+      // Verify stored outbound payload matches the immutable approved correction fields
+      const delta = wb.payloadDelta ?? {};
+      const deltaSemester =
+        delta.semester_number === undefined ? null : (delta.semester_number as number | null);
+      const deltaScale =
+        delta.score_scale === undefined ? null : (delta.score_scale as string | null);
+      if (
+        delta.field_name !== corr.fieldName ||
+        deltaSemester !== (corr.semesterNumber ?? null) ||
+        deltaScale !== (corr.scoreScale ?? null) ||
+        String(delta.proposed_value ?? '') !== corr.proposedValue
+      ) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'WRITEBACK_PAYLOAD_MISMATCH',
+          'The queued register update payload does not match the approved correction request.',
+        );
+      }
+
+      if (corr.version !== dto.expectedVersion) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'VERSION_CONFLICT',
+          'This record changed in another session. Reload before confirming the register update.',
+        );
+      }
+
+      await tx.execute(
+        sql`SELECT "season_membership_id" FROM "app"."student_profiles" WHERE "season_membership_id" = ${mem.id} FOR UPDATE`,
+      );
+      const [profile] = await tx
+        .select()
+        .from(studentProfiles)
+        .where(eq(studentProfiles.seasonMembershipId, mem.id))
+        .limit(1);
+
+      const currentRev = profile?.registerRevision ?? 0;
+
+      // Reject out-of-order / stale acknowledgements even when writeback key matches and rev > currentRev
+      if (wb.expectedRegisterRev === null || currentRev !== wb.expectedRegisterRev) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'REGISTER_STATE_CHANGED',
+          `The official record moved from revision ${wb.expectedRegisterRev ?? 'unknown'} to revision ${currentRev} after approval. Re-verify before updating.`,
+        );
+      }
+
+      if (dto.acknowledgedRegisterRev <= currentRev) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'STALE_REGISTER_REVISION',
+          `Confirmed revision must exceed the current official revision (${currentRev}).`,
+        );
+      }
+
+      const fieldName = corr.fieldName as CorrectionFieldName;
+      let existingSemRows: Array<typeof academicSemesterRecords.$inferSelect> = [];
+      if (fieldName === 'semester_cgpa') {
+        if (!corr.semesterNumber) {
+          throw new AccessError(HttpStatus.BAD_REQUEST, 'VALIDATION_ERROR', 'Missing semester number.');
+        }
+        await tx.execute(
+          sql`SELECT "id" FROM "app"."academic_semester_records" WHERE "season_membership_id" = ${mem.id} FOR UPDATE`,
+        );
+        existingSemRows = await tx
+          .select()
+          .from(academicSemesterRecords)
+          .where(eq(academicSemesterRecords.seasonMembershipId, mem.id));
+
+        // Guard against semester-level out-of-order records even if student_profiles revision lagged
+        const maxRevForTargetSem = existingSemRows
+          .filter(
+            (r) =>
+              r.programmeType === mem.programmeType && r.semesterNumber === corr.semesterNumber,
+          )
+          .reduce((max, r) => Math.max(max, r.registerRevision), 0);
+
+        if (
+          maxRevForTargetSem > wb.expectedRegisterRev ||
+          maxRevForTargetSem >= dto.acknowledgedRegisterRev
+        ) {
+          throw new AccessError(
+            HttpStatus.CONFLICT,
+            'STALE_REGISTER_REVISION',
+            `A newer verified record (Rev ${maxRevForTargetSem}) already exists for Semester ${corr.semesterNumber}.`,
+          );
+        }
+      }
+
+      const clockRes = await tx.execute<{ effective_at: Date }>(
+        sql`SELECT clock_timestamp() AS effective_at`,
+      );
+      const effectiveAt = new Date(clockRes.rows[0]?.effective_at ?? new Date());
+
+      // Apply strictly to the authoritative record tables (preserving earlier semester rows,
+      // registration_receipt_snapshot, application_versions, and approved rosters untouched!)
+      if (fieldName === 'semester_cgpa') {
+        const currentLatest = existingSemRows.find((r) => r.isLatest);
+        const highestExistingSem =
+          currentLatest?.semesterNumber ??
+          existingSemRows.reduce((max, r) => Math.max(max, r.semesterNumber), 0);
+        // Only promote `isLatest = true` when correcting the latest or a newer semester;
+        // correcting an earlier semester preserves the higher semester as the latest CGPA!
+        const shouldBecomeLatest =
+          !currentLatest || corr.semesterNumber! >= highestExistingSem;
+
+        if (shouldBecomeLatest && currentLatest) {
+          await tx
+            .update(academicSemesterRecords)
+            .set({ isLatest: false })
+            .where(
+              and(
+                eq(academicSemesterRecords.seasonMembershipId, mem.id),
+                eq(academicSemesterRecords.isLatest, true),
+              ),
+            );
+        }
+        await tx.insert(academicSemesterRecords).values({
+          seasonMembershipId: mem.id,
+          programmeType: mem.programmeType,
+          semesterNumber: corr.semesterNumber!,
+          cgpaValue: corr.proposedValue,
+          registerRevision: dto.acknowledgedRegisterRev,
+          isLatest: shouldBecomeLatest,
+          verifiedByUserId: actor.userId,
+          verifiedAt: effectiveAt,
+        });
+      } else if (fieldName === 'full_name') {
+        await tx
+          .update(users)
+          .set({ fullName: corr.proposedValue, updatedAt: effectiveAt })
+          .where(eq(users.id, mem.userId));
+      } else if (fieldName === 'programme_branch') {
+        await tx
+          .update(seasonMemberships)
+          .set({ programmeBranch: corr.proposedValue, updatedAt: effectiveAt })
+          .where(eq(seasonMemberships.id, mem.id));
+      }
+
+      const profileUpdates: Partial<typeof studentProfiles.$inferInsert> = {
+        registerRevision: dto.acknowledgedRegisterRev,
+        lastSyncedAt: effectiveAt,
+        updatedAt: effectiveAt,
+      };
+      if (fieldName === 'has_active_backlog') {
+        profileUpdates.hasActiveBacklog = corr.proposedValue === 'true';
+      } else if (fieldName === 'tenth_score') {
+        profileUpdates.tenthScore = corr.proposedValue;
+        profileUpdates.tenthScoreScale = corr.scoreScale ?? 'PERCENTAGE';
+      } else if (fieldName === 'twelfth_score') {
+        profileUpdates.twelfthScore = corr.proposedValue;
+        profileUpdates.twelfthScoreScale = corr.scoreScale ?? 'PERCENTAGE';
+      } else if (fieldName === 'ug_cgpa') {
+        profileUpdates.ugCgpa = corr.proposedValue;
+        profileUpdates.ugScoreScale = corr.scoreScale ?? 'CGPA_10';
+      } else if (fieldName === 'personal_email') {
+        profileUpdates.personalEmail = corr.proposedValue;
+      } else if (fieldName === 'contact_number') {
+        profileUpdates.contactNumber = corr.proposedValue;
+      }
+
+      if (profile) {
+        await tx
+          .update(studentProfiles)
+          .set(profileUpdates)
+          .where(eq(studentProfiles.seasonMembershipId, mem.id));
+      } else {
+        await tx.insert(studentProfiles).values({
+          seasonMembershipId: mem.id,
+          ...profileUpdates,
+        });
+      }
+
+      await tx
+        .update(writebackRecords)
+        .set({
+          status: 'RECONCILED_ACKNOWLEDGED',
+          ackId: dto.ackId,
+          acknowledgedRegisterRev: dto.acknowledgedRegisterRev,
+          acknowledgedAt: effectiveAt,
+          updatedAt: effectiveAt,
+        })
+        .where(eq(writebackRecords.id, wb.id));
+
+      const [updatedCorr] = await tx
+        .update(academicCorrectionRequests)
+        .set({
+          status: 'RECONCILED_WITH_REGISTER',
+          registerRevisionAcked: dto.acknowledgedRegisterRev,
+          version: corr.version + 1,
+          updatedAt: effectiveAt,
+        })
+        .where(eq(academicCorrectionRequests.id, corr.id))
+        .returning();
+
+      const impacted = await this.getImpactedDrives(tx, mem.id);
+      await tx.insert(auditEvents).values({
+        seasonId: corr.seasonId,
+        actorUserId: actor.userId,
+        actingRoleContext: 'ADMIN',
+        targetStudentUserId: mem.userId,
+        entityType: 'academic_correction_request',
+        entityId: corr.id,
+        action: 'ACADEMIC_CORRECTION_RECONCILED',
+        metadataRedacted: {
+          field_name: corr.fieldName,
+          acknowledged_register_rev: dto.acknowledgedRegisterRev,
+          impacted_role_codes: impacted.map((d) => d.roleCode),
+        },
+        requestId,
+      });
+
+      const [updatedProfile] = await tx
+        .select()
+        .from(studentProfiles)
+        .where(eq(studentProfiles.seasonMembershipId, mem.id))
+        .limit(1);
+
+      return {
+        item: await this.buildSingleReviewerItem(tx, updatedCorr!, mem, updatedProfile),
+        idempotentReplay: false,
+      };
+    });
+  }
+
+  private async buildSingleReviewerItem(
+    tx: TxDb,
+    corr: typeof academicCorrectionRequests.$inferSelect,
+    mem: typeof seasonMemberships.$inferSelect,
+    profile: typeof studentProfiles.$inferSelect | undefined,
+  ): Promise<ReviewerCorrectionItem> {
+    const [season] = await tx
+      .select({ code: placementSeasons.code })
+      .from(placementSeasons)
+      .where(eq(placementSeasons.id, corr.seasonId))
+      .limit(1);
+
+    const userIds = [mem.userId];
+    if (corr.reviewedByUserId && !userIds.includes(corr.reviewedByUserId)) {
+      userIds.push(corr.reviewedByUserId);
+    }
+    const userRows = await tx
+      .select({ id: users.id, fullName: users.fullName })
+      .from(users)
+      .where(inArray(users.id, userIds));
+    const userNameById = new Map(userRows.map((u) => [u.id, u.fullName]));
+
+    const wbById = new Map<string, typeof writebackRecords.$inferSelect>();
+    if (corr.writebackId) {
+      const [wb] = await tx
+        .select()
+        .from(writebackRecords)
+        .where(eq(writebackRecords.id, corr.writebackId))
+        .limit(1);
+      if (wb) wbById.set(wb.id, wb);
+    }
+
+    const semRows = await tx
+      .select()
+      .from(academicSemesterRecords)
+      .where(eq(academicSemesterRecords.seasonMembershipId, mem.id));
+    const studentName = userNameById.get(mem.userId) ?? '';
+    const currentRegisterRevision = profile?.registerRevision ?? 0;
+
+    const base = await this.toCorrectionItem(tx, corr, userNameById, wbById);
+    const impacted = await this.getImpactedDrives(tx, mem.id);
+
+    return {
+      ...base,
+      seasonCode: season?.code ?? '',
+      studentUserId: mem.userId,
+      studentRollNumber: mem.rollNumber,
+      studentFullName: studentName,
+      programmeType: mem.programmeType,
+      programmeBranch: mem.programmeBranch,
+      currentLiveValue: readCurrentFieldValue({
+        fieldName: corr.fieldName as CorrectionFieldName,
+        semesterNumber: corr.semesterNumber ?? null,
+        userFullName: studentName,
+        membershipBranch: mem.programmeBranch,
+        profile,
+        semRows,
+      }),
+      currentRegisterRevision,
+      isStaleSource:
+        corr.status !== 'RECONCILED_WITH_REGISTER' &&
+        corr.status !== 'REJECTED' &&
+        currentRegisterRevision > corr.sourceRegisterRevision,
+      impactedDrives: impacted,
+    };
+  }
+}

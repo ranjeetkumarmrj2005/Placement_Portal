@@ -1,0 +1,171 @@
+@import '@fontsource/public-sans/400.css';
+@import '@fontsource/public-sans/500.css';
+@import '@fontsource/public-sans/600.css';
+@import '@fontsource/public-sans/700.css';
+@import '@fontsource/roboto-mono/500.css';
+@import '@fontsource/roboto-mono/600.css';
+@import 'tailwindcss';
+
+/* ==========================================================================
+ * Civic Clarity+ Design System Tokens — NIT Delhi Placement Portal
+ * High-contrast daylight institutional palette preserving approved Civic Clarity
+ * identity (#0D4A4E teal rail, #102A43 admin governance rail, #0369A1 sapphire
+ * primary actions, #F1F5F9 cool slate canvas, crisp slate borders).
+ * ========================================================================== */
+@theme {
+  /* Brand & Structural Surfaces */
+  --color-civic-teal: #0d4a4e;
+  --color-civic-teal-hover: #0a3c40;
+  --color-civic-teal-dark: #082f32;
+  --color-civic-teal-soft: #e6f1f1;
+
+  --color-civic-admin: #102a43;
+  --color-civic-admin-hover: #1a3a5c;
+  --color-civic-admin-dark: #0b1e31;
+
+  --color-civic-sapphire: #0369a1;
+  --color-civic-sapphire-dark: #075985;
+  --color-civic-sapphire-soft: #e0f2fe;
+
+  /* Neutrals */
+  --color-civic-canvas: #f1f5f9;
+  --color-civic-surface: #ffffff;
+  --color-civic-surface-subtle: #f8fafc;
+  --color-civic-surface-muted: #e2e8f0;
+  --color-civic-border: #94a3b8;
+  --color-civic-border-soft: #cbd5e1;
+  --color-civic-border-hairline: #e2e8f0;
+
+  /* Typography */
+  --color-civic-ink: #090d16;
+  --color-civic-ink-secondary: #1e293b;
+  --color-civic-muted: #334155;
+  --color-civic-subtle-text: #475569;
+
+  /* Semantic Status Tokens (high-contrast daylight pairs) */
+  --color-status-success-bg: #dcfce7;
+  --color-status-success-border: #86efac;
+  --color-status-success-fg: #14532d;
+
+  --color-status-warning-bg: #fef3c7;
+  --color-status-warning-border: #fcd34d;
+  --color-status-warning-fg: #78350f;
+
+  --color-status-danger-bg: #fee2e2;
+  --color-status-danger-border: #fca5a5;
+  --color-status-danger-fg: #7f1d1d;
+
+  --color-status-info-bg: #e0f2fe;
+  --color-status-info-border: #7dd3fc;
+  --color-status-info-fg: #0c4a6e;
+
+  --color-status-neutral-bg: #f1f5f9;
+  --color-status-neutral-border: #cbd5e1;
+  --color-status-neutral-fg: #1e293b;
+
+  /* Fonts */
+  --font-sans: 'Public Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'Roboto Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  /* Subtle elevation (prefer borders over heavy shadows) */
+  --shadow-popover: 0 8px 24px -4px rgb(9 13 22 / 0.14), 0 2px 6px -1px rgb(9 13 22 / 0.08);
+  --shadow-dialog: 0 18px 42px -12px rgb(9 13 22 / 0.24), 0 4px 12px -2px rgb(9 13 22 / 0.08);
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+    font-family: var(--font-sans);
+    background-color: var(--color-civic-canvas);
+    color: var(--color-civic-ink);
+    text-size-adjust: 100%;
+    overflow-x: clip;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--color-civic-canvas);
+    color: var(--color-civic-ink);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+  }
+
+  /* Universal high-contrast keyboard focus indicator */
+  :focus-visible {
+    outline: 2px solid var(--color-civic-sapphire);
+    outline-offset: 2px;
+  }
+
+  /* Tabular numerals for IDs, roll numbers, compensation, dates, and counts */
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Skip-to-content link for keyboard users */
+  .skip-link {
+    position: fixed;
+    top: -100px;
+    left: 12px;
+    z-index: 100;
+    background: var(--color-civic-sapphire);
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 0.8125rem;
+    padding: 0.625rem 0.875rem;
+    border-radius: 6px;
+    text-decoration: none;
+    transition: top 120ms ease;
+  }
+  .skip-link:focus {
+    top: 12px;
+    outline: 2px solid #ffffff;
+    outline-offset: 2px;
+  }
+
+  /* Respect user motion preferences globally */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+/* Signature Variation A Login — Civic Crest Hero */
+.civic-login-scrim {
+  background: linear-gradient(
+    180deg,
+    rgb(13 74 78 / 0.84) 0%,
+    rgb(13 74 78 / 0.28) 38%,
+    rgb(13 74 78 / 0.08) 60%,
+    rgb(13 74 78 / 0.84) 100%
+  );
+}
+
+@media (max-width: 1023px) {
+  .civic-login-scrim {
+    background: linear-gradient(
+      180deg,
+      rgb(13 74 78 / 0.86) 0%,
+      rgb(13 74 78 / 0.42) 48%,
+      rgb(13 74 78 / 0.18) 68%,
+      rgb(13 74 78 / 0.86) 100%
+    );
+  }
+}
+
+/* Mobile bottom dock safe-area clearance */
+.pb-dock-safe {
+  padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+}
+@media (min-width: 1024px) {
+  .pb-dock-safe {
+    padding-bottom: 2.5rem;
+  }
+}

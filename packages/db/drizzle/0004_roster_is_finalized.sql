@@ -1,0 +1,1 @@
+ALTER TABLE "app"."roster_revisions" ADD COLUMN "is_finalized" boolean DEFAULT false NOT NULL;

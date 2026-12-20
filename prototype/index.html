@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NIT Delhi Placement Portal — Disposable Synthetic Prototype</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Visibly Separate Prototype Demo Control Bar -->
+  <div class="demo-bar" role="region" aria-label="Prototype Demo Controls">
+    <div class="demo-bar-left">
+      <div class="demo-bar-title">
+        <span class="demo-tag">Prototype Demo Controls (Synthetic Only)</span>
+        <span class="demo-hint">Switch roles here — not part of the live portal</span>
+      </div>
+      <div class="demo-quick-roles" role="group" aria-label="Quick switch demo role">
+        <button type="button" class="demo-pill" data-quick-persona="login">Login</button>
+        <button type="button" class="demo-pill" data-quick-persona="student:26DEMO001">Student</button>
+        <button type="button" class="demo-pill" data-quick-persona="coordinator">Coordinator</button>
+        <button type="button" class="demo-pill" data-quick-persona="admin">Admin</button>
+      </div>
+      <label for="personaSelect" class="sr-only-sm">Scenario / Student:</label>
+      <select id="personaSelect" class="demo-select" aria-label="Select demo persona or student scenario">
+        <option value="login">Login Screen</option>
+        <option value="coordinator">T&amp;P Coordinator (Aster Labs)</option>
+        <option value="student:26DEMO001">Student 26DEMO001 (Final Track)</option>
+        <option value="student:26DEMO002">Student 26DEMO002 (Pre-Final Withdraw)</option>
+        <option value="student:26DEMO003">Student 26DEMO003 (Reminder + R2)</option>
+        <option value="student:26DEMO006">Student 26DEMO006 (Pending R1)</option>
+        <option value="student:26DEMO009">Student 26DEMO009 (Cutoff Test)</option>
+        <option value="student:26DEMO010">Student 26DEMO010 (Appeal -> Eligible)</option>
+        <option value="admin">Administrator (Governance)</option>
+      </select>
+      <label for="clockSelect">Clock:</label>
+      <select id="clockSelect" class="demo-select">
+        <option value="before">Before Cutoff (18 Oct, 14:15 IST)</option>
+        <option value="at_cutoff">At Exact Cutoff (20 Oct, 18:00:00 IST)</option>
+      </select>
+    </div>
+    <div class="demo-bar-right">
+      <button id="btnDesktop" class="demo-btn active" type="button">Desktop</button>
+      <button id="btnTablet" class="demo-btn" type="button">Tablet (768px)</button>
+      <button id="btnMobile" class="demo-btn" type="button">Mobile (375px)</button>
+      <button id="btnPresetDemo" class="demo-btn" type="button">Load Mid-Drive Demo</button>
+      <button id="btnReset" class="demo-btn demo-btn-warn" type="button">Reset Flow</button>
+    </div>
+  </div>
+
+  <div class="stage-wrap">
+    <div id="portalFrame" class="portal-frame"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

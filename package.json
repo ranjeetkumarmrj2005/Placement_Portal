@@ -1,0 +1,38 @@
+{
+  "name": "nit-delhi-placement-portal",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.30.1",
+  "engines": {
+    "node": ">=22.12.0 <27"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @placemd/api --filter @placemd/worker --filter @placemd/web dev",
+    "dev:web": "pnpm --filter @placemd/web dev",
+    "dev:api": "pnpm --filter @placemd/api dev",
+    "dev:worker": "pnpm --filter @placemd/worker dev",
+    "build": "pnpm --filter @placemd/contracts --filter @placemd/db build && pnpm --filter @placemd/api --filter @placemd/worker --filter @placemd/web build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "eslint apps packages",
+    "test": "pnpm -r test",
+    "test:integration": "pnpm --filter @placemd/db test:integration",
+    "test:security": "pnpm --filter @placemd/api test:security",
+    "verify:artifacts": "node scripts/verify-prod-artifacts.mjs",
+    "db:up": "docker compose up -d postgres mailpit",
+    "db:down": "docker compose down",
+    "db:logs": "docker compose logs -f postgres mailpit",
+    "clean": "node -e \"const fs=require('node:fs'); for(const p of ['apps/web/dist','apps/api/dist','apps/worker/dist','packages/contracts/dist','packages/db/dist']) fs.rmSync(p,{recursive:true,force:true});\""
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.5",
+    "eslint": "10.17.0",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "eslint-plugin-react-refresh": "0.5.8",
+    "globals": "17.15.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.76.0",
+    "vitest": "5.1.2"
+  }
+}
