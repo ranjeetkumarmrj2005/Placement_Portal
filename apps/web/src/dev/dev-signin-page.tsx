@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Button } from '../components/ui/button.js';
+import { broadcastAuthEvent, clearClientAuthState } from '../lib/auth-sync.js';
 
 /**
  * Developer-only synthetic sign-in helper mounted exclusively inside
@@ -30,6 +31,8 @@ export function DevSigninPage() {
         setError(body.message || `Sign-in failed (HTTP ${res.status}).`);
         return;
       }
+      clearClientAuthState();
+      broadcastAuthEvent('ACCOUNT_CHANGED');
       window.location.assign(redirectTo);
     } catch {
       setError('Unable to reach the local API server on port 3001.');

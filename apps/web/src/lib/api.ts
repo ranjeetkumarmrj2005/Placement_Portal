@@ -16,6 +16,9 @@ import {
   type SubmitCorrectionRequest,
   type UpdateResumeLinkRequest,
 } from '@placemd/contracts';
+import { getClientAuthEpoch, StaleAuthResponseError } from './auth-sync.js';
+
+export { StaleAuthResponseError };
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -35,7 +38,9 @@ async function requestJson<T>(
   path: string,
   options: RequestInit = {},
   csrfToken?: string,
+  guardEpoch = true,
 ): Promise<T> {
+  const startEpoch = getClientAuthEpoch();
   const headers = new Headers(options.headers);
   if (options.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -51,6 +56,10 @@ async function requestJson<T>(
     cache: 'no-store',
   });
 
+  if (guardEpoch && getClientAuthEpoch() !== startEpoch) {
+    throw new StaleAuthResponseError();
+  }
+
   if (!res.ok) {
     let errBody: Partial<ApiError> = {};
     try {
@@ -58,10 +67,17 @@ async function requestJson<T>(
     } catch {
       // Fallback to generic HTTP status message
     }
+    if (guardEpoch && getClientAuthEpoch() !== startEpoch) {
+      throw new StaleAuthResponseError();
+    }
     throw new ApiClientError(res.status, errBody);
   }
 
-  return (await res.json()) as T;
+  const data = (await res.json()) as T;
+  if (guardEpoch && getClientAuthEpoch() !== startEpoch) {
+    throw new StaleAuthResponseError();
+  }
+  return data;
 }
 
 export const portalApi = {
@@ -74,6 +90,7 @@ export const portalApi = {
       '/api/auth/logout',
       { method: 'POST' },
       csrfToken,
+      false,
     );
   },
 

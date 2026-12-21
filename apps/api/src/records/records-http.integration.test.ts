@@ -433,6 +433,8 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
       payload: {
         decision: 'APPROVE',
         expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        expectedLiveScoreScale: 'CGPA_10',
         reviewReason: 'Verified against official revised grade sheet reference.',
       },
     });
@@ -581,6 +583,8 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
       payload: {
         decision: 'APPROVE',
         expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        expectedLiveScoreScale: 'CGPA_10',
         reviewReason: 'Attempted self approval must fail closed.',
       },
     });
@@ -629,6 +633,8 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
       payload: {
         decision: 'APPROVE',
         expectedVersion: 1,
+        expectedRegisterRevision: 2,
+        expectedLiveScoreScale: 'CGPA_10',
         reviewReason: 'Approving without acknowledging stale source rev.',
       },
     });
@@ -643,6 +649,8 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
         payload: {
           decision: 'APPROVE',
           expectedVersion: 1,
+          expectedRegisterRevision: 2,
+          expectedLiveScoreScale: 'CGPA_10',
           reviewReason: 'Reviewed latest value and confirming approve.',
           acknowledgeStaleSource: true,
         },
@@ -713,6 +721,8 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
       payload: {
         decision: 'APPROVE',
         expectedVersion: 1,
+        expectedRegisterRevision: 2,
+        expectedLiveScoreScale: 'CGPA_10',
         reviewReason: 'Verified Semester 4 revision sheet.',
       },
     });
@@ -786,6 +796,8 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
         payload: {
           decision: 'APPROVE',
           expectedVersion: 1,
+          expectedRegisterRevision: 3,
+          expectedLiveScoreScale: 'PERCENTAGE',
           reviewReason: 'Confirmed 10-point scale from certificate.',
         },
       })
@@ -838,6 +850,8 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
         payload: {
           decision: 'APPROVE',
           expectedVersion: 1,
+          expectedRegisterRevision: 4,
+          expectedContactRevision: 0,
           reviewReason: 'Verified contact number update.',
         },
       })
@@ -900,6 +914,8 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
         payload: {
           decision: 'APPROVE',
           expectedVersion: 1,
+          expectedRegisterRevision: 5,
+          expectedLiveScoreScale: 'CGPA_10',
           reviewReason: 'Approved for semester drift guard check.',
         },
       })
@@ -1101,13 +1117,13 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
       method: 'POST',
       url: `/api/records/review/corrections/${c1Id}/decision`,
       headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
-      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Verified Class 10th official certificate.' },
+      payload: { decision: 'APPROVE', expectedVersion: 1, expectedRegisterRevision: 1, expectedLiveScoreScale: 'PERCENTAGE', reviewReason: 'Verified Class 10th official certificate.' },
     })).json<{ version: number; writebackIdempotencyKey: string }>();
     const c2App = (await app.inject({
       method: 'POST',
       url: `/api/records/review/corrections/${c2Id}/decision`,
       headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
-      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Verified Class 12th official certificate.' },
+      payload: { decision: 'APPROVE', expectedVersion: 1, expectedRegisterRevision: 1, expectedLiveScoreScale: 'PERCENTAGE', reviewReason: 'Verified Class 12th official certificate.' },
     })).json<{ version: number; writebackIdempotencyKey: string }>();
 
     // 2. Confirm first correction -> moves register rev 1 -> 2
@@ -1192,7 +1208,7 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
       method: 'POST',
       url: `/api/records/review/corrections/${reissued.replacementItem.id}/decision`,
       headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
-      payload: { decision: 'APPROVE', expectedVersion: reissued.replacementItem.version, reviewReason: 'Re-verified against rev 2 official record.' },
+      payload: { decision: 'APPROVE', expectedVersion: reissued.replacementItem.version, expectedRegisterRevision: 2, expectedLiveScoreScale: 'PERCENTAGE', reviewReason: 'Re-verified against rev 2 official record.' },
     })).json<{ version: number; writebackIdempotencyKey: string }>();
     const repAck = await app.inject({
       method: 'POST',
@@ -1227,7 +1243,7 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
       method: 'POST',
       url: `/api/records/review/corrections/${b1Id}/decision`,
       headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
-      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Approved pending external sync.' },
+      payload: { decision: 'APPROVE', expectedVersion: 1, expectedRegisterRevision: 3, reviewReason: 'Approved pending external sync.' },
     })).json<{ version: number }>();
     // Simulate external drift rev 3 -> 4
     await migDb.db.update(studentProfiles).set({ registerRevision: 4 }).where(eq(studentProfiles.seasonMembershipId, m!.id));
@@ -1521,7 +1537,7 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
       method: 'POST',
       url: `/api/records/review/corrections/${phId}/decision`,
       headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
-      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Phone update verified by office.' },
+      payload: { decision: 'APPROVE', expectedVersion: 1, expectedRegisterRevision: 1, expectedContactRevision: 0, reviewReason: 'Phone update verified by office.' },
     })).json<{ version: number; writebackIdempotencyKey: string }>();
 
     // Resume-only update must NOT trigger a false-positive contact conflict!
@@ -1594,7 +1610,7 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
       method: 'POST',
       url: `/api/records/review/corrections/${emId}/decision`,
       headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
-      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Approved backup email update.' },
+      payload: { decision: 'APPROVE', expectedVersion: 1, expectedRegisterRevision: 2, expectedContactRevision: 1, reviewReason: 'Approved backup email update.' },
     })).json<{ version: number; writebackIdempotencyKey: string }>();
 
     // Student legitimately changes personal_email via Season Registration draft -> advances contactRevision!
@@ -1631,5 +1647,553 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
     const [finalProf] = await migDb.db.select().from(studentProfiles).where(eq(studentProfiles.seasonMembershipId, m!.id));
     expect(finalProf?.personalEmail).toBe('reg-newer@demo.invalid');
     expect(finalProf?.contactNumber).toBe('+919822222222');
+  });
+
+  it('rejects explicitly contradictory semester_cgpa scales before persistence without altering historical records (RA-01)', async () => {
+    const stu = await loginAs('USR-T43-STU', 'STUDENT');
+    const beforeRows = await migDb.db
+      .select()
+      .from(academicCorrectionRequests)
+      .where(eq(academicCorrectionRequests.seasonMembershipId, stuMemId));
+
+    for (const [key, scale, val] of [
+      ['corr_ra01_cgpa4_00001', 'CGPA_4', '3.50'],
+      ['corr_ra01_pct_0000001', 'PERCENTAGE', '8.5'],
+    ] as const) {
+      const bad = await app.inject({
+        method: 'POST',
+        url: `/api/records/seasons/${seasonId}/corrections`,
+        headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+        payload: {
+          idempotencyKey: key,
+          fieldName: 'semester_cgpa',
+          semesterNumber: 6,
+          scoreScale: scale,
+          proposedValue: val,
+          reason: 'Testing explicit contradictory scale rejection.',
+          evidenceRef: null,
+        },
+      });
+      expect(bad.statusCode).toBe(400);
+      expect(bad.json()).toMatchObject({ code: 'VALIDATION_ERROR' });
+    }
+
+    const afterRows = await migDb.db
+      .select()
+      .from(academicCorrectionRequests)
+      .where(eq(academicCorrectionRequests.seasonMembershipId, stuMemId));
+    expect(afterRows).toHaveLength(beforeRows.length);
+  });
+
+  it('binds contact approvals to displayed revisions (0->1->2, draft, submit), handles legacy missing baselines, allows recovery, and ignores resume-only edits (RA-02)', async () => {
+    const [admRow] = await migDb.db.select().from(users).where(eq(users.canonicalCode, 'USR-ADM01'));
+    const code = 'USR-T43-RA02';
+    await migDb.db.insert(users).values({
+      canonicalCode: code,
+      fullName: 'RA02 Contact Student',
+      institutionalEmail: 'ra02@demo.invalid',
+      isSyntheticDemo: true,
+      status: 'ACTIVE',
+    }).onConflictDoNothing({ target: users.canonicalCode });
+    const [u] = await migDb.db.select().from(users).where(eq(users.canonicalCode, code));
+    await migDb.db.insert(externalIdentities).values({
+      userId: u!.id,
+      idpIssuer: 'https://demo-idp.invalid',
+      idpSubject: 'sso-ra02',
+      hostedDomain: 'demo.invalid',
+      emailVerified: true,
+      boundByUserId: admRow!.id,
+    }).onConflictDoNothing();
+    await migDb.db.insert(userRoleAssignments).values({
+      userId: u!.id,
+      seasonId,
+      role: 'STUDENT',
+      canCreateDrives: false,
+      assignedByUserId: admRow!.id,
+    }).onConflictDoNothing();
+    await migDb.db.insert(seasonMemberships).values({
+      seasonId,
+      userId: u!.id,
+      rollNumber: '26RA02001',
+      programmeType: 'B_TECH',
+      programmeBranch: 'CSE',
+      registrationStatus: 'DRAFT',
+    }).onConflictDoNothing();
+    const [m] = await migDb.db.select().from(seasonMemberships).where(and(eq(seasonMemberships.seasonId, seasonId), eq(seasonMemberships.userId, u!.id)));
+    await migDb.db.insert(studentProfiles).values({
+      seasonMembershipId: m!.id,
+      personalEmail: 'init@demo.invalid',
+      contactNumber: '+919800000000',
+      bonafideStatus: 'VERIFIED',
+      bonafideVerifiedByUserId: admRow!.id,
+      bonafideVerifiedAt: new Date('2026-10-01T09:00:00.000Z'),
+      registerRevision: 1,
+      contactRevision: 0,
+    }).onConflictDoNothing({ target: studentProfiles.seasonMembershipId });
+
+    const stu = await loginAs(code, 'STUDENT');
+    const adm = await loginAs('USR-ADM01', 'ADMIN');
+
+    // 1. Request submitted at contact_revision = 0
+    const reqRes = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_ra02_phone_000001',
+        fieldName: 'contact_number',
+        semesterNumber: null,
+        scoreScale: null,
+        proposedValue: '+919800000099',
+        reason: 'Updating mobile contact number.',
+        evidenceRef: null,
+      },
+    });
+    expect(reqRes.statusCode).toBe(200);
+    const corrId = reqRes.json<{ item: { id: string } }>().item.id;
+
+    // 2. Contact rev advances 0 -> 1 via registration DRAFT (admin opens review at rev 1)
+    const regView1 = (await app.inject({
+      method: 'GET',
+      url: `/api/registrations/seasons/${seasonId}`,
+      headers: { cookie: stu.cookie },
+    })).json<{ workflow: { version: number } }>();
+    const draft1 = await app.inject({
+      method: 'PUT',
+      url: `/api/registrations/seasons/${seasonId}/draft`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: regView1.workflow.version,
+        personalEmail: 'init@demo.invalid',
+        contactNumber: '9800000011',
+        permanentAddress: 'Synthetic Hostel',
+        currentResumeUrl: 'https://drive.google.com/file/d/DEMO_RA02/view',
+      },
+    });
+    expect(draft1.statusCode).toBe(200);
+
+    // 3. Unrelated resume-only edit does NOT bump contact_revision!
+    const draft1Ver = draft1.json<{ workflow: { version: number } }>().workflow.version;
+    const resOnly = await app.inject({
+      method: 'PUT',
+      url: `/api/resumes/seasons/${seasonId}/me`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: draft1Ver,
+        idempotencyKey: 'res_ra02_only_0000001',
+        resumeUrl: 'https://drive.google.com/file/d/DEMO_RA02_V2/view',
+        displayLabel: 'Resume V2',
+      },
+    });
+    expect(resOnly.statusCode).toBe(200);
+    const [profAfterResume] = await migDb.db.select().from(studentProfiles).where(eq(studentProfiles.seasonMembershipId, m!.id));
+    expect(profAfterResume?.contactRevision).toBe(1);
+
+    // 4. Contact rev advances 1 -> 2 via registration SUBMIT while admin still holds displayed rev 1!
+    const resVer = resOnly.json<{ view: { profile: { membershipVersion: number } } }>().view.profile.membershipVersion;
+    const submitRes = await app.inject({
+      method: 'POST',
+      url: `/api/registrations/seasons/${seasonId}/submit`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: resVer,
+        idempotencyKey: 'reg_ra02_submit_00001',
+        personalEmail: 'init@demo.invalid',
+        contactNumber: '9800000022',
+        permanentAddress: 'Synthetic Hostel',
+        currentResumeUrl: 'https://drive.google.com/file/d/DEMO_RA02_V2/view',
+        confirmedAccurate: true,
+      },
+    });
+    expect(submitRes.statusCode).toBe(200);
+
+    // Generic acknowledgeStaleSource=true MUST NOT authorize unseen rev 1 -> 2 drift!
+    const unseenApprove = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${corrId}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE',
+        expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        expectedContactRevision: 1,
+        acknowledgeStaleSource: true,
+        reviewReason: 'Approving stale view after unseen submit.',
+      },
+    });
+    expect(unseenApprove.statusCode).toBe(409);
+    expect(unseenApprove.json()).toMatchObject({ code: 'STALE_SOURCE_REVISION' });
+
+    // Omitting expectedRegisterRevision on APPROVE is rejected 400
+    const missingDisplayedRev = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${corrId}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE',
+        expectedVersion: 1,
+        reviewReason: 'Missing displayed revisions must fail.',
+      },
+    });
+    expect(missingDisplayedRev.statusCode).toBe(400);
+
+    // 5. Admin reloads fresh rev 2 and approves concurrently -> [200, 409]
+    const [d1, d2] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: `/api/records/review/corrections/${corrId}/decision`,
+        headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+        payload: {
+          decision: 'APPROVE',
+          expectedVersion: 1,
+          expectedRegisterRevision: 1,
+          expectedContactRevision: 2,
+          acknowledgeStaleSource: true,
+          reviewReason: 'Fresh rev 2 verified and approved.',
+        },
+      }),
+      app.inject({
+        method: 'POST',
+        url: `/api/records/review/corrections/${corrId}/decision`,
+        headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+        payload: {
+          decision: 'REJECT',
+          expectedVersion: 1,
+          reviewReason: 'Competing reviewer rejection decision.',
+        },
+      }),
+    ]);
+    expect([d1.statusCode, d2.statusCode].sort()).toEqual([200, 409]);
+
+    // 6. Legacy pending contact correction with missing contact baseline (source_contact_revision NULL)
+    const legacyId = 'b0000000-0000-4000-8000-000000000402';
+    const legacyKey = 'WB-LEGACY-RA02-EMAIL';
+    const [wbLeg] = await migDb.db
+      .insert(writebackRecords)
+      .values({
+        writebackIdempotencyKey: legacyKey,
+        seasonId,
+        seasonMembershipId: m!.id,
+        entityType: 'ACADEMIC_CORRECTION',
+        entityId: legacyId,
+        payloadDelta: {
+          field_name: 'personal_email',
+          semester_number: null,
+          score_scale: null,
+          proposed_value: 'legacy@demo.invalid',
+          source_register_revision: 1,
+          // Intentionally omit source_contact_revision (pre-0011 legacy envelope)
+        },
+        verifiedByUserId: admRow!.id,
+        verifiedAt: new Date(),
+        expectedRegisterRev: 1,
+        status: 'PENDING_WRITEBACK',
+      })
+      .returning();
+    await migDb.db.insert(academicCorrectionRequests).values({
+      id: legacyId,
+      seasonId,
+      seasonMembershipId: m!.id,
+      requestedByUserId: u!.id,
+      fieldName: 'personal_email',
+      sourceRegisterRevision: 1,
+      sourceContactRevision: null,
+      currentValueSnapshot: 'init@demo.invalid',
+      proposedValue: 'legacy@demo.invalid',
+      reason: 'Legacy pre-tracking email correction.',
+      idempotencyKey: 'corr_ra02_legacy_00001',
+      payloadSha256: '5'.repeat(64),
+      writebackId: wbLeg!.id,
+      status: 'APPROVED_PENDING_REGISTER_SYNC',
+      reviewedByUserId: admRow!.id,
+      reviewReason: 'Legacy approval without contact baseline.',
+      reviewedAt: new Date(),
+      version: 2,
+    });
+
+    const queue = (await app.inject({
+      method: 'GET',
+      url: `/api/records/review/corrections?seasonId=${seasonId}`,
+      headers: { cookie: adm.cookie },
+    })).json<Array<{ id: string; sourceContactRevision: number | null; isStaleSource: boolean; isWritebackStale: boolean }>>();
+    const legRow = queue.find((x) => x.id === legacyId);
+    expect(legRow?.sourceContactRevision).toBeNull();
+    expect(legRow?.isStaleSource).toBe(true);
+    expect(legRow?.isWritebackStale).toBe(true);
+
+    // Blind ack on legacy missing baseline MUST fail closed (409 REGISTER_STATE_CHANGED)
+    const legAck = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${legacyId}/acknowledge`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: 2,
+        writebackIdempotencyKey: legacyKey,
+        ackId: 'REG-LEG-001',
+        acknowledgedRegisterRev: 2,
+      },
+    });
+    expect(legAck.statusCode).toBe(409);
+    expect(legAck.json()).toMatchObject({ code: 'REGISTER_STATE_CHANGED' });
+
+    // Supported stale recovery reissues with real current contactRevision (2) — never fabricating 0!
+    const recover = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${legacyId}/resolve-stale`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: 2,
+        action: 'REISSUE_PENDING_APPROVAL',
+        resolutionReason: 'Legacy envelope lacked contact baseline; reissuing for fresh review.',
+        confirmReviewedFreshValues: true,
+      },
+    });
+    expect(recover.statusCode).toBe(200);
+    expect(recover.json<{ replacementItem: { sourceContactRevision: number } }>().replacementItem.sourceContactRevision).toBe(2);
+  });
+
+  it('requires explicit expectedLiveScoreScale (omitted vs null vs match vs conflict) and handles both-null legacy score edge case (RA-02)', async () => {
+    const adm = await loginAs('USR-ADM01', 'ADMIN');
+    const [u] = await migDb.db
+      .insert(users)
+      .values({
+        canonicalCode: 'USR-RA02-SC01',
+        fullName: 'RA02 Score Student',
+        institutionalEmail: 'ra02-sc01@demo.invalid',
+        isSyntheticDemo: true,
+        status: 'ACTIVE',
+      })
+      .returning();
+    await migDb.db.insert(externalIdentities).values({
+      userId: u!.id,
+      idpIssuer: 'https://demo-idp.invalid',
+      idpSubject: 'sso-ra02-sc01',
+      hostedDomain: 'demo.invalid',
+      emailVerified: true,
+      boundByUserId: admId,
+    });
+    await migDb.db.insert(userRoleAssignments).values({
+      userId: u!.id,
+      seasonId,
+      role: 'STUDENT',
+      canCreateDrives: false,
+      assignedByUserId: admId,
+    });
+    const [mem] = await migDb.db
+      .insert(seasonMemberships)
+      .values({
+        seasonId,
+        userId: u!.id,
+        rollNumber: '26RA02SC01',
+        programmeType: 'B_TECH',
+        programmeBranch: 'ECE',
+        registrationStatus: 'VERIFIED_ACTIVE',
+        registeredAt: new Date(),
+        version: 1,
+      })
+      .returning();
+    await migDb.db.insert(studentProfiles).values({
+      seasonMembershipId: mem!.id,
+      tenthScore: null, // reachable: no tenth score recorded yet (live scale is null)
+      tenthScoreScale: null,
+      twelfthScore: '86.00',
+      twelfthScoreScale: 'PERCENTAGE', // reachable legacy mismatch: live scale known, historical snapshot null
+      registerRevision: 1,
+      contactRevision: 0,
+    });
+
+    const [bothNullCorr] = await migDb.db
+      .insert(academicCorrectionRequests)
+      .values({
+        seasonId,
+        seasonMembershipId: mem!.id,
+        requestedByUserId: u!.id,
+        fieldName: 'tenth_score',
+        scoreScale: 'PERCENTAGE',
+        sourceRegisterRevision: 1,
+        currentValueSnapshot: null,
+        currentValueScaleSnapshot: null, // both historical & live scale null (no recorded score yet)
+        proposedValue: '89.50',
+        reason: 'Initial tenth score entry where no prior score or scale exists.',
+        idempotencyKey: 'corr_ra02_both_null_01',
+        payloadSha256: '9'.repeat(64),
+        status: 'SUBMITTED',
+        version: 1,
+      })
+      .returning();
+
+    // 1. Omitted expectedLiveScoreScale MUST fail closed with 400 VALIDATION_ERROR (zero DB mutation)
+    const omittedRes = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${bothNullCorr!.id}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE',
+        expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        acknowledgeStaleSource: true,
+        reviewReason: 'Omitted expectedLiveScoreScale must be rejected.',
+      },
+    });
+    expect(omittedRes.statusCode).toBe(400);
+    expect(omittedRes.json()).toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    // 2. Conflicting explicit scale ('PERCENTAGE' when live is null) MUST fail 409 STALE_SOURCE_REVISION
+    const mismatchRes = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${bothNullCorr!.id}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE',
+        expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        expectedLiveScoreScale: 'PERCENTAGE',
+        acknowledgeStaleSource: true,
+        reviewReason: 'Wrong displayed live scale must be rejected.',
+      },
+    });
+    expect(mismatchRes.statusCode).toBe(409);
+    expect(mismatchRes.json()).toMatchObject({ code: 'STALE_SOURCE_REVISION' });
+
+    // 3. Explicit null matches absent live score scale -> approves cleanly (no false baseline warning!)
+    const okNull = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${bothNullCorr!.id}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE',
+        expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        expectedLiveScoreScale: null,
+        reviewReason: 'Verified absent initial score with explicit null live scale.',
+      },
+    });
+    expect(okNull.statusCode).toBe(200);
+    expect(okNull.json<{ status: string }>().status).toBe('APPROVED_PENDING_REGISTER_SYNC');
+
+    // 4. Legacy populated score where historical snapshot scale is null & live scale is known ('PERCENTAGE')
+    const [legacyTwelfth] = await migDb.db
+      .insert(academicCorrectionRequests)
+      .values({
+        seasonId,
+        seasonMembershipId: mem!.id,
+        requestedByUserId: u!.id,
+        fieldName: 'twelfth_score',
+        scoreScale: 'PERCENTAGE',
+        sourceRegisterRevision: 1,
+        currentValueSnapshot: '86.00',
+        currentValueScaleSnapshot: null,
+        proposedValue: '87.50',
+        reason: 'Legacy twelfth score with missing historical scale snapshot.',
+        idempotencyKey: 'corr_ra02_legacy_tw_01',
+        payloadSha256: '8'.repeat(64),
+        status: 'SUBMITTED',
+        version: 1,
+      })
+      .returning();
+
+    const queue = (await app.inject({
+      method: 'GET',
+      url: `/api/records/review/corrections?seasonId=${seasonId}`,
+      headers: { cookie: adm.cookie },
+    })).json<Array<{ id: string; isStaleSource: boolean; currentValueScaleSnapshot: string | null; currentLiveScoreScale: string | null; staleReason: string | null }>>();
+    const legRow = queue.find((r) => r.id === legacyTwelfth!.id);
+    expect(legRow?.currentValueScaleSnapshot).toBeNull();
+    expect(legRow?.currentLiveScoreScale).toBe('PERCENTAGE');
+    expect(legRow?.isStaleSource).toBe(true);
+    expect(legRow?.staleReason).toMatch(/lacks a recorded original score scale/i);
+
+    // 5. Populated score without baseline ack MUST fail 409; explicit matching 'PERCENTAGE' + ack approves!
+    const noAck = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${legacyTwelfth!.id}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE',
+        expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        expectedLiveScoreScale: 'PERCENTAGE',
+        reviewReason: 'Missing baseline acknowledgement must fail.',
+      },
+    });
+    expect(noAck.statusCode).toBe(409);
+    expect(noAck.json()).toMatchObject({ code: 'STALE_SOURCE_REVISION' });
+
+    const okLegacy = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${legacyTwelfth!.id}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE',
+        expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        expectedLiveScoreScale: 'PERCENTAGE',
+        acknowledgeStaleSource: true,
+        reviewReason: 'Verified missing historical scale against live PERCENTAGE.',
+      },
+    });
+    expect(okLegacy.statusCode).toBe(200);
+
+    // 6. Populated live scale (CGPA_10): explicit null MUST fail 409, matching 'CGPA_10' succeeds
+    const stu = await loginAs('USR-RA02-SC01', 'STUDENT');
+    const [semRow] = await migDb.db
+      .insert(academicSemesterRecords)
+      .values({
+        seasonMembershipId: mem!.id,
+        programmeType: 'B_TECH',
+        semesterNumber: 4,
+        cgpaValue: '8.10',
+        registerRevision: 1,
+        isLatest: true,
+        verifiedByUserId: admId,
+        verifiedAt: new Date(),
+      })
+      .returning();
+    expect(semRow?.cgpaValue).toBe('8.10');
+    const sub = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_ra02_live_cgpa10_01',
+        fieldName: 'semester_cgpa',
+        semesterNumber: 4,
+        proposedValue: '8.25',
+        reason: 'Updated semester 4 GPA.',
+        evidenceRef: null,
+      },
+    });
+    expect(sub.statusCode).toBe(200);
+    const semCorrId = sub.json<{ item: { id: string } }>().item.id;
+
+    const explicitNullOnKnown = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${semCorrId}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE',
+        expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        expectedLiveScoreScale: null,
+        acknowledgeStaleSource: true,
+        reviewReason: 'Explicit null against known CGPA_10 must fail.',
+      },
+    });
+    expect(explicitNullOnKnown.statusCode).toBe(409);
+    expect(explicitNullOnKnown.json()).toMatchObject({ code: 'STALE_SOURCE_REVISION' });
+
+    const matchingKnown = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${semCorrId}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE',
+        expectedVersion: 1,
+        expectedRegisterRevision: 1,
+        expectedLiveScoreScale: 'CGPA_10',
+        reviewReason: 'Explicit matching CGPA_10 scale approved.',
+      },
+    });
+    expect(matchingKnown.statusCode).toBe(200);
   });
 });

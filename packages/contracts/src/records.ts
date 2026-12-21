@@ -280,6 +280,19 @@ export function validateCorrectionFieldValue(input: {
         message: `Select a valid semester number between 1 and ${maxSem} for your programme.`,
       };
     }
+    // RA-01: Accept omitted/null scale (ordinary student form) or explicit CGPA_10;
+    // reject any contradictory scale rather than silently relabelling the score.
+    if (
+      input.scoreScale !== null &&
+      input.scoreScale !== undefined &&
+      input.scoreScale !== 'CGPA_10'
+    ) {
+      return {
+        ok: false,
+        message:
+          'Semester CGPA uses the 10-point CGPA scale (CGPA 10). Do not submit a percentage or 4-point scale.',
+      };
+    }
     if (!DECIMAL_2_RE.test(raw)) {
       return { ok: false, message: 'Enter a valid CGPA with up to 2 decimal places (e.g. 8.45).' };
     }
@@ -417,6 +430,10 @@ export const ReviewCorrectionDecisionSchema = z
       .min(10, 'Provide a clear review reason (at least 10 characters).')
       .max(1000, 'Review reason must be 1,000 characters or fewer.'),
     acknowledgeStaleSource: z.boolean().optional(),
+    // RA-02: Bind approvals to the exact source revisions & live scale displayed to the reviewer.
+    expectedRegisterRevision: z.number().int().min(0).optional(),
+    expectedContactRevision: z.number().int().min(0).optional(),
+    expectedLiveScoreScale: ScoreScaleSchema.nullable().optional(),
   })
   .strict();
 export type ReviewCorrectionDecision = z.infer<typeof ReviewCorrectionDecisionSchema>;

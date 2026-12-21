@@ -540,26 +540,57 @@ export class SessionService {
     });
   }
 
+  /**
+   * RA-06: Commit session revocation first so an audit-table outage can never leave a
+   * session active. Emit SESSION_REVOKED only for the transition that actually revoked
+   * the session (preventing duplicate success events under concurrent logout requests).
+   * If audit persistence fails after revocation, log a sanitized diagnostic without
+   * tokens/PII and still report the confirmed revocation honestly.
+   */
   async revokeSession(
     auth: RequestAuthContext,
     reason: string,
     requestId?: string,
-  ): Promise<void> {
+  ): Promise<{ revoked: boolean; auditPersisted: boolean }> {
     const { db } = this.requireDb();
-    await db
+    const revokedRows = await db
       .update(sessions)
       .set({ revokedAt: sql`clock_timestamp()` })
-      .where(and(eq(sessions.id, auth.sessionId), isNull(sessions.revokedAt)));
+      .where(and(eq(sessions.id, auth.sessionId), isNull(sessions.revokedAt)))
+      .returning({ id: sessions.id });
 
-    await db.insert(auditEvents).values({
-      actorUserId: auth.userId,
-      actingRoleContext: auth.activeRoleContext,
-      entityType: 'session',
-      entityId: auth.sessionId,
-      action: 'SESSION_REVOKED',
-      reason,
-      requestId,
-    });
+    if (revokedRows.length === 0) {
+      return { revoked: false, auditPersisted: false };
+    }
+
+    try {
+      await db.insert(auditEvents).values({
+        actorUserId: auth.userId,
+        actingRoleContext: auth.activeRoleContext,
+        entityType: 'session',
+        entityId: auth.sessionId,
+        action: 'SESSION_REVOKED',
+        reason,
+        requestId,
+      });
+      return { revoked: true, auditPersisted: true };
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'UNKNOWN';
+      process.stderr.write(
+        `${JSON.stringify({
+          level: 'error',
+          event: 'LOGOUT_AUDIT_PERSISTENCE_FAILED',
+          action: 'SESSION_REVOKED',
+          entityId: auth.sessionId,
+          requestId: requestId ?? null,
+          pgCode: code,
+        })}\n`,
+      );
+      return { revoked: true, auditPersisted: false };
+    }
   }
 
   toSessionResponse(auth: RequestAuthContext): SessionResponse {

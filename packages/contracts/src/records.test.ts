@@ -238,4 +238,56 @@ describe('@placemd/contracts academic record correction validators', () => {
       }).success,
     ).toBe(true);
   });
+
+  it('rejects explicitly contradictory scales on semester_cgpa while allowing omitted or CGPA_10 (RA-01)', () => {
+    expect(
+      validateCorrectionFieldValue({
+        fieldName: 'semester_cgpa',
+        proposedValue: '8.45',
+        programmeType: 'B_TECH',
+        semesterNumber: 6,
+        scoreScale: null,
+      }),
+    ).toMatchObject({ ok: true, normalizedValue: '8.45', normalizedScoreScale: 'CGPA_10' });
+
+    expect(
+      validateCorrectionFieldValue({
+        fieldName: 'semester_cgpa',
+        proposedValue: '8.4',
+        programmeType: 'M_TECH',
+        semesterNumber: 1,
+        scoreScale: 'CGPA_10',
+      }),
+    ).toMatchObject({ ok: true, normalizedValue: '8.40', normalizedScoreScale: 'CGPA_10' });
+
+    expect(
+      validateCorrectionFieldValue({
+        fieldName: 'semester_cgpa',
+        proposedValue: '3.50',
+        programmeType: 'M_TECH',
+        semesterNumber: 1,
+        scoreScale: 'CGPA_4',
+      }),
+    ).toMatchObject({ ok: false });
+
+    expect(
+      validateCorrectionFieldValue({
+        fieldName: 'semester_cgpa',
+        proposedValue: '8.5',
+        programmeType: 'M_TECH',
+        semesterNumber: 1,
+        scoreScale: 'PERCENTAGE',
+      }),
+    ).toMatchObject({ ok: false });
+
+    expect(
+      validateCorrectionFieldValue({
+        fieldName: 'semester_cgpa',
+        proposedValue: '10.01',
+        programmeType: 'B_TECH',
+        semesterNumber: 6,
+        scoreScale: 'CGPA_10',
+      }),
+    ).toMatchObject({ ok: false });
+  });
 });

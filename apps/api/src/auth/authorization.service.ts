@@ -665,13 +665,80 @@ export class AuthorizationService {
 
     return runWithDenialAudit(db, () =>
       db.transaction(async (tx) => {
-        const [grant] = await tx
-          .select()
+        // RA-03: Discover candidate active global ADMIN grant(s) for the acting administrator
+        // and lock BOTH actor grant(s) and target assignment in strict ascending UUID order
+        // (FOR UPDATE) to prevent deadlocks and ensure a revoked actor cannot finish revoking.
+        const candidateActorGrants = await tx
+          .select({ id: userRoleAssignments.id })
           .from(userRoleAssignments)
-          .where(eq(userRoleAssignments.id, assignmentId))
-          .for('update')
-          .limit(1);
+          .where(
+            and(
+              eq(userRoleAssignments.userId, actor.userId),
+              isNull(userRoleAssignments.seasonId),
+              eq(userRoleAssignments.role, 'ADMIN'),
+              isNull(userRoleAssignments.revokedAt),
+            ),
+          );
 
+        const candidateActorIds = candidateActorGrants.map((g) => g.id);
+        if (candidateActorIds.length === 0) {
+          throw new DenialWithAuditError(
+            new AccessError(
+              HttpStatus.FORBIDDEN,
+              'ROLE_GRANT_REVOKED',
+              'Active Administrator authorization is required to revoke role grants.',
+            ),
+            {
+              actorUserId: actor.userId,
+              actingRoleContext: 'ADMIN',
+              entityType: 'user_role_assignment',
+              entityId: assignmentId,
+              action: 'ROLE_REVOCATION_DENIED',
+              reason: 'Acting administrator lacked an active global ADMIN grant.',
+              requestId,
+            },
+          );
+        }
+
+        const idsToLock = Array.from(new Set([...candidateActorIds, assignmentId])).sort();
+        const lockedRows: Array<typeof userRoleAssignments.$inferSelect> = [];
+        for (const lockId of idsToLock) {
+          const [row] = await tx
+            .select()
+            .from(userRoleAssignments)
+            .where(eq(userRoleAssignments.id, lockId))
+            .for('update')
+            .limit(1);
+          if (row) lockedRows.push(row);
+        }
+
+        const activeActorGrant = lockedRows.find(
+          (row) =>
+            row.userId === actor.userId &&
+            row.seasonId === null &&
+            row.role === 'ADMIN' &&
+            row.revokedAt === null,
+        );
+        if (!activeActorGrant) {
+          throw new DenialWithAuditError(
+            new AccessError(
+              HttpStatus.FORBIDDEN,
+              'ROLE_GRANT_REVOKED',
+              'Your Administrator authorization was revoked before this action completed.',
+            ),
+            {
+              actorUserId: actor.userId,
+              actingRoleContext: 'ADMIN',
+              entityType: 'user_role_assignment',
+              entityId: assignmentId,
+              action: 'ROLE_REVOCATION_DENIED',
+              reason: 'Acting administrator grant was revoked prior to acquiring transaction lock.',
+              requestId,
+            },
+          );
+        }
+
+        const grant = lockedRows.find((row) => row.id === assignmentId);
         if (!grant) {
           throw new AccessError(
             HttpStatus.NOT_FOUND,
@@ -702,47 +769,66 @@ export class AuthorizationService {
           );
         }
 
-      if (!grant.revokedAt) {
-        await tx
-          .update(userRoleAssignments)
-          .set({
-            revokedAt: sql`clock_timestamp()`,
-            revokeReason: reason,
-          })
-          .where(eq(userRoleAssignments.id, grant.id));
-      }
+        if (!grant.revokedAt) {
+          await tx
+            .update(userRoleAssignments)
+            .set({
+              revokedAt: sql`clock_timestamp()`,
+              revokeReason: reason,
+            })
+            .where(eq(userRoleAssignments.id, grant.id));
+        }
 
-      const revokedSessions = await tx
-        .update(sessions)
-        .set({ revokedAt: sql`clock_timestamp()` })
-        .where(
-          and(
-            eq(sessions.userId, grant.userId),
-            eq(sessions.activeRoleContext, grant.role),
-            isNull(sessions.revokedAt),
-          ),
-        )
-        .returning({ id: sessions.id });
+        // Lock target sessions in deterministic ascending ID order before updating
+        const sessionsToRevoke = await tx
+          .select({ id: sessions.id })
+          .from(sessions)
+          .where(
+            and(
+              eq(sessions.userId, grant.userId),
+              eq(sessions.activeRoleContext, grant.role),
+              isNull(sessions.revokedAt),
+            ),
+          )
+          .orderBy(sessions.id)
+          .for('update');
 
-      await tx.insert(auditEvents).values({
-        seasonId: grant.seasonId,
-        actorUserId: actor.userId,
-        actingRoleContext: 'ADMIN',
-        targetStudentUserId: grant.userId,
-        entityType: 'user_role_assignment',
-        entityId: grant.id,
-        action: 'ROLE_GRANT_REVOKED',
-        reason,
-        metadataRedacted: {
-          revoked_role: grant.role,
-          revoked_sessions_count: revokedSessions.length,
-        },
-        requestId,
-      });
+        let revokedSessionsCount = 0;
+        if (sessionsToRevoke.length > 0) {
+          const revokedSessions = await tx
+            .update(sessions)
+            .set({ revokedAt: sql`clock_timestamp()` })
+            .where(
+              and(
+                eq(sessions.userId, grant.userId),
+                eq(sessions.activeRoleContext, grant.role),
+                isNull(sessions.revokedAt),
+              ),
+            )
+            .returning({ id: sessions.id });
+          revokedSessionsCount = revokedSessions.length;
+        }
+
+        await tx.insert(auditEvents).values({
+          seasonId: grant.seasonId,
+          actorUserId: actor.userId,
+          actingRoleContext: 'ADMIN',
+          targetStudentUserId: grant.userId,
+          entityType: 'user_role_assignment',
+          entityId: grant.id,
+          action: 'ROLE_GRANT_REVOKED',
+          reason,
+          metadataRedacted: {
+            revoked_role: grant.role,
+            revoked_sessions_count: revokedSessionsCount,
+            actor_grant_id: activeActorGrant.id,
+          },
+          requestId,
+        });
 
         return {
           revokedAssignmentId: grant.id,
-          revokedSessionsCount: revokedSessions.length,
+          revokedSessionsCount,
         };
       }),
     );

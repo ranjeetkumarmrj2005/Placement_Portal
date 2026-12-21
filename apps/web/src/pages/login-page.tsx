@@ -20,9 +20,9 @@ import { AlertBanner } from '../components/ui/feedback.js';
 export function LoginPage() {
   const [noticeVisible, setNoticeVisible] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [sessionExpiredNotice] = useState(() => {
-    if (typeof window === 'undefined') return false;
-    return new URLSearchParams(window.location.search).get('signedOut') === 'expired';
+  const [signOutReason] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('signedOut');
   });
   const helpPanelId = useId();
   const helpWrapRef = useRef<HTMLDivElement | null>(null);
@@ -117,9 +117,30 @@ export function LoginPage() {
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </Button>
 
-              {sessionExpiredNotice && !noticeVisible ? (
+              {signOutReason === 'expired' && !noticeVisible ? (
                 <AlertBanner tone="info" title="Previous session ended">
                   Your previous session had already expired. Sign in again to continue.
+                </AlertBanner>
+              ) : null}
+
+              {signOutReason === 'other_tab' && !noticeVisible ? (
+                <AlertBanner tone="info" title="Signed out in another tab">
+                  Your session was ended in another browser tab or window. Sign in again to
+                  continue.
+                </AlertBanner>
+              ) : null}
+
+              {signOutReason === 'account_changed' && !noticeVisible ? (
+                <AlertBanner tone="info" title="Account or role changed">
+                  Your active account or role changed in another browser tab. Private information
+                  was cleared. Sign in again if needed.
+                </AlertBanner>
+              ) : null}
+
+              {signOutReason === 'access_revoked' && !noticeVisible ? (
+                <AlertBanner tone="warning" title="Access role revoked">
+                  Your active role is no longer authorized. Private information was cleared. Sign in
+                  again if needed.
                 </AlertBanner>
               ) : null}
 

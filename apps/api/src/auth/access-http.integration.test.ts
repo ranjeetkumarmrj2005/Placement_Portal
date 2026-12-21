@@ -12,6 +12,7 @@ import {
   SESSION_COOKIE_NAME_SECURE,
 } from '@placemd/contracts';
 import {
+  academicCorrectionRequests,
   and,
   assertLiveTestDatabaseIdentity,
   auditEvents,
@@ -28,6 +29,7 @@ import {
   seasonMemberships,
   sessions,
   sql,
+  studentProfiles,
   userRoleAssignments,
   users,
   type DatabaseClient,
@@ -42,6 +44,7 @@ import { ApiExceptionFilter } from '../../dist/auth/errors.js';
 import { SessionService, sha256Hex } from '../../dist/auth/session.service.js';
 import { loadApiEnv } from '../../dist/env.js';
 import { HealthController } from '../../dist/health.controller.js';
+import { RecordsService } from '../../dist/records/records.service.js';
 import { API_ENV_TOKEN, DB_CLIENT_TOKEN } from '../../dist/tokens.js';
 
 class UndecoratedTestController {
@@ -1183,5 +1186,369 @@ describe('Task 4.1 HTTP-level & live PostgreSQL 18 security verification', () =>
     } finally {
       await Promise.all([pool1.pool.end(), pool2.pool.end(), observer.pool.end()]);
     }
+  });
+
+  it('locks acting ADMIN grant deterministically in real revokeRoleAssignment and decideCorrection services without deadlocks (RA-03)', { timeout: 20_000 }, async () => {
+    const suffix = Date.now().toString(36);
+    const makeAdmin = async (tag: string) => {
+      const [u] = await migDb.db
+        .insert(users)
+        .values({
+          canonicalCode: `USR-RA03-${tag}-${suffix}`,
+          fullName: `RA03 Admin ${tag}`,
+          institutionalEmail: `ra03-${tag.toLowerCase()}-${suffix}@demo.invalid`,
+          isSyntheticDemo: true,
+          status: 'ACTIVE',
+        })
+        .returning();
+      const [g] = await migDb.db
+        .insert(userRoleAssignments)
+        .values({
+          userId: u!.id,
+          seasonId: null,
+          role: 'ADMIN',
+          canCreateDrives: false,
+          assignedByUserId: adm01Id,
+        })
+        .returning();
+      const ctx = {
+        userId: u!.id,
+        canonicalCode: u!.canonicalCode,
+        fullName: u!.fullName,
+        institutionalEmail: u!.institutionalEmail,
+        isSyntheticDemo: true,
+        sessionId: '00000000-0000-4000-8000-000000000303',
+        tokenSha256: 'a'.repeat(64),
+        csrfToken: 'c'.repeat(48),
+        activeRoleContext: 'ADMIN' as const,
+        availableRoles: [{ role: 'ADMIN' as const, seasonId: null, canCreateDrives: false }],
+        expiresAt: new Date(Date.now() + 600_000),
+      };
+      return { user: u!, grant: g!, ctx };
+    };
+
+    const admA = await makeAdmin('A');
+    const targetC = await makeAdmin('C');
+    const svcDb1 = createDatabaseClient(appUrl, { max: 1, application_name: 'ra03_svc1' });
+    const svcDb2 = createDatabaseClient(appUrl, { max: 1, application_name: 'ra03_svc2' });
+    const holdPool = createDatabaseClient(appUrl, { max: 2, application_name: 'ra03_hold' });
+    const observer = createDatabaseClient(migratorUrl, { max: 1, application_name: 'ra03_obs' });
+    const authz1 = new AuthorizationService(svcDb1);
+    const authz2 = new AuthorizationService(svcDb2);
+    const records1 = new RecordsService(svcDb1);
+
+    const getBackendPid = async (client: { query: (sql: string) => Promise<{ rows: Array<{ pid: number }> }> }) => {
+      const r = await client.query('SELECT pg_backend_pid() AS pid');
+      return Number(r.rows[0]!.pid);
+    };
+
+    const waitForSpecificWaiter = async (
+      waiterAppName: string,
+      blockerPid: number,
+      label: string,
+    ): Promise<number> => {
+      for (let i = 0; i < 160; i++) {
+        const r = await observer.pool.query<{ pid: number }>(
+          `SELECT a.pid
+             FROM pg_stat_activity a
+            WHERE a.datname = current_database()
+              AND a.application_name = $1
+              AND $2::int = ANY(pg_blocking_pids(a.pid))`,
+          [waiterAppName, blockerPid],
+        );
+        if (r.rows.length > 0) return Number(r.rows[0]!.pid);
+        await new Promise((res) => setTimeout(res, 15));
+      }
+      const diag = await observer.pool.query(
+        `SELECT pid, application_name, state, wait_event_type, pg_blocking_pids(pid) AS blockers, left(query, 80) AS q
+           FROM pg_stat_activity
+          WHERE datname = current_database() AND pid <> pg_backend_pid()`,
+      );
+      throw new Error(
+        `Timed out waiting for ${waiterAppName} to be blocked by PID ${blockerPid} (${label}). Active=${JSON.stringify(diag.rows)}`,
+      );
+    };
+
+    const waitForAppBlockedByPid = async (
+      waiterAppName: string,
+      blockerPid: number,
+      label: string,
+    ): Promise<number> => waitForSpecificWaiter(waiterAppName, blockerPid, label);
+
+    try {
+      // 1. Actor A's own grant is revoked while revokeRoleAssignment(A -> C) is waiting on lock
+      const hold1 = await holdPool.pool.connect();
+      try {
+        const hold1Pid = await getBackendPid(hold1);
+        await hold1.query('BEGIN');
+        await hold1.query(`SELECT id FROM app.user_role_assignments WHERE id = $1 FOR UPDATE`, [
+          admA.grant.id,
+        ]);
+        const reqId1 = `ra03-revoked-actor-${suffix}`;
+        const pendingRevoke = authz1.revokeRoleAssignment(
+          admA.ctx,
+          targetC.grant.id,
+          'Actor revoked while waiting',
+          reqId1,
+        );
+        await waitForAppBlockedByPid('ra03_svc1', hold1Pid, 'actorA revoke waiting on own grant');
+        await hold1.query(
+          `UPDATE app.user_role_assignments SET revoked_at = clock_timestamp(), revoke_reason = 'Revoked mid-flight' WHERE id = $1`,
+          [admA.grant.id],
+        );
+        await hold1.query('COMMIT');
+
+        await expect(pendingRevoke).rejects.toMatchObject({
+          code: 'ROLE_GRANT_REVOKED',
+          status: 403,
+        });
+        const [cAfter] = await migDb.db
+          .select()
+          .from(userRoleAssignments)
+          .where(eq(userRoleAssignments.id, targetC.grant.id));
+        expect(cAfter?.revokedAt).toBeNull();
+        const denial1 = await migDb.db
+          .select()
+          .from(auditEvents)
+          .where(eq(auditEvents.requestId, reqId1));
+        expect(denial1).toHaveLength(1);
+        expect(denial1[0]?.action).toBe('ROLE_REVOCATION_DENIED');
+      } finally {
+        hold1.release();
+      }
+
+      // 2. Two admins concurrently target each other (D -> E, E -> D): strictly 1 wins, 1 denied 403, ZERO deadlock!
+      const admD = await makeAdmin('D');
+      const admE = await makeAdmin('E');
+      const reqDE = `ra03-de-${suffix}`;
+      const reqED = `ra03-ed-${suffix}`;
+      const [resDE, resED] = await Promise.allSettled([
+        authz1.revokeRoleAssignment(admD.ctx, admE.grant.id, 'Mutual D revokes E', reqDE),
+        authz2.revokeRoleAssignment(admE.ctx, admD.grant.id, 'Mutual E revokes D', reqED),
+      ]);
+      const fulfilled = [resDE, resED].filter((r) => r.status === 'fulfilled');
+      const rejected = [resDE, resED].filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0]?.reason).toMatchObject({ code: 'ROLE_GRANT_REVOKED', status: 403 });
+      const loserReqId = resDE.status === 'rejected' ? reqDE : reqED;
+      const mutualDenial = await migDb.db
+        .select()
+        .from(auditEvents)
+        .where(eq(auditEvents.requestId, loserReqId));
+      expect(mutualDenial).toHaveLength(1);
+      expect(mutualDenial[0]?.action).toBe('ROLE_REVOCATION_DENIED');
+
+      // 3. Real business write (RecordsService.decideCorrection) under BOTH orderings
+      const [s01Mem] = await migDb.db
+        .select()
+        .from(seasonMemberships)
+        .where(and(eq(seasonMemberships.seasonId, season26Id), eq(seasonMemberships.userId, s01Id)));
+      const [s01Prof] = await migDb.db
+        .select()
+        .from(studentProfiles)
+        .where(eq(studentProfiles.seasonMembershipId, s01Mem!.id));
+      const [corr1] = await migDb.db
+        .insert(academicCorrectionRequests)
+        .values({
+          seasonId: season26Id,
+          seasonMembershipId: s01Mem!.id,
+          requestedByUserId: s01Id,
+          fieldName: 'full_name',
+          sourceRegisterRevision: s01Prof?.registerRevision ?? 1,
+          currentValueSnapshot: 'Old Name',
+          proposedValue: 'RA03 Order1 Name',
+          reason: 'RA03 ordering 1 business write test.',
+          idempotencyKey: `ra03_corr1_${suffix}`,
+          payloadSha256: '7'.repeat(64),
+          status: 'SUBMITTED',
+          version: 1,
+        })
+        .returning();
+
+      // Ordering 3a: Revocation commits BEFORE decideCorrection acquires FOR SHARE
+      const bizAdm1 = await makeAdmin('BZ1');
+      const holdBiz1 = await holdPool.pool.connect();
+      try {
+        const holdBiz1Pid = await getBackendPid(holdBiz1);
+        await holdBiz1.query('BEGIN');
+        await holdBiz1.query(`SELECT id FROM app.user_role_assignments WHERE id = $1 FOR UPDATE`, [
+          bizAdm1.grant.id,
+        ]);
+        const biz1ReqId = `ra03-biz1-${suffix}`;
+        const decPromise = records1.decideCorrection(
+          bizAdm1.ctx,
+          corr1!.id,
+          { decision: 'REJECT', expectedVersion: 1, reviewReason: 'Rejecting under concurrent revocation.' },
+          biz1ReqId,
+        );
+        await waitForAppBlockedByPid('ra03_svc1', holdBiz1Pid, 'decideCorrection waiting on revoked grant');
+        await holdBiz1.query(
+          `UPDATE app.user_role_assignments SET revoked_at = clock_timestamp(), revoke_reason = 'Revoked first' WHERE id = $1`,
+          [bizAdm1.grant.id],
+        );
+        await holdBiz1.query('COMMIT');
+        await expect(decPromise).rejects.toMatchObject({ code: 'ROLE_GRANT_REVOKED', status: 403 });
+        const [corrAfter1] = await migDb.db
+          .select()
+          .from(academicCorrectionRequests)
+          .where(eq(academicCorrectionRequests.id, corr1!.id));
+        expect(corrAfter1?.status).toBe('SUBMITTED');
+        // RA-03 durable denial audit requirement: strictly 1 sanitized denial row persisted!
+        const biz1Denials = await migDb.db
+          .select()
+          .from(auditEvents)
+          .where(eq(auditEvents.requestId, biz1ReqId));
+        expect(biz1Denials).toHaveLength(1);
+        expect(biz1Denials[0]?.actorUserId).toBe(bizAdm1.user.id);
+        expect(biz1Denials[0]?.entityId).toBe(corr1!.id);
+        expect(biz1Denials[0]?.action).toBe('ROLE_GRANT_REVOKED_DENIED');
+        expect(JSON.stringify(biz1Denials[0]?.metadataRedacted ?? {})).not.toContain('RA03 Order1 Name');
+      } finally {
+        holdBiz1.release();
+      }
+
+      // Ordering 3b: decideCorrection acquires FOR SHARE FIRST (then waits on correction row); revocation deterministically blocked by decideCorrection PID
+      const bizAdm2 = await makeAdmin('BZ2');
+      const holdBiz2 = await holdPool.pool.connect();
+      try {
+        const holdBiz2Pid = await getBackendPid(holdBiz2);
+        await holdBiz2.query('BEGIN');
+        await holdBiz2.query(`SELECT id FROM app.academic_correction_requests WHERE id = $1 FOR UPDATE`, [
+          corr1!.id,
+        ]);
+        const decPromise2 = records1.decideCorrection(
+          bizAdm2.ctx,
+          corr1!.id,
+          { decision: 'REJECT', expectedVersion: 1, reviewReason: 'Authorized before revocation committed.' },
+          `ra03-biz2-${suffix}`,
+        );
+        const decPid = await waitForAppBlockedByPid(
+          'ra03_svc1',
+          holdBiz2Pid,
+          'decideCorrection holding FOR SHARE and waiting on correction row',
+        );
+        const revPromise2 = authz2.revokeRoleAssignment(
+          targetC.ctx,
+          bizAdm2.grant.id,
+          'Revoke after authorized business op',
+          `ra03-rev2-${suffix}`,
+        );
+        // Deterministic proof via pg_blocking_pids — NO arbitrary sleep!
+        await waitForAppBlockedByPid(
+          'ra03_svc2',
+          decPid,
+          'revocation blocked directly behind decideCorrection FOR SHARE grant lock',
+        );
+        await holdBiz2.query('COMMIT');
+
+        const decided = await decPromise2;
+        const revoked = await revPromise2;
+        expect(decided.status).toBe('REJECTED');
+        expect(revoked.revokedAssignmentId).toBe(bizAdm2.grant.id);
+      } finally {
+        holdBiz2.release();
+      }
+    } finally {
+      await Promise.all([
+        svcDb1.pool.end(),
+        svcDb2.pool.end(),
+        holdPool.pool.end(),
+        observer.pool.end(),
+      ]);
+    }
+  });
+
+  it('prevents duplicate SESSION_REVOKED events on concurrent logout and revokes session even when audit insert fails (RA-06)', async () => {
+    const suffix = Date.now().toString(36);
+    const env = loadApiEnv({
+      NODE_ENV: 'test',
+      APP_MODE: 'demo',
+      ENABLE_DEV_AUTH: 'true',
+      WEB_ORIGIN,
+      SESSION_CSRF_SECRET: 'test-csrf-secret-key-at-least-32-chars!!',
+      APP_DATABASE_URL: appUrl,
+    });
+    const svc = new SessionService(env, appDb);
+
+    // 1. Concurrent double logout -> exactly 1 SESSION_REVOKED event
+    const [sess1] = await migDb.db
+      .insert(sessions)
+      .values({
+        userId: s01Id,
+        activeRoleContext: 'STUDENT',
+        tokenSha256: sha256Hex(`ra06-tok-1-${suffix}`),
+        expiresAt: new Date(Date.now() + 600_000),
+      })
+      .returning();
+    const ctx1 = {
+      userId: s01Id,
+      canonicalCode: 'USR-S01',
+      fullName: 'S01',
+      institutionalEmail: 's01@demo.invalid',
+      isSyntheticDemo: true,
+      sessionId: sess1!.id,
+      tokenSha256: sess1!.tokenSha256,
+      csrfToken: 'c'.repeat(48),
+      activeRoleContext: 'STUDENT' as const,
+      availableRoles: [],
+      expiresAt: sess1!.expiresAt,
+    };
+    const [l1, l2] = await Promise.all([
+      svc.revokeSession(ctx1, 'User signed out', `ra06-conc-1-${suffix}`),
+      svc.revokeSession(ctx1, 'User signed out', `ra06-conc-2-${suffix}`),
+    ]);
+    expect([l1.revoked, l2.revoked].sort()).toEqual([false, true]);
+    const events1 = await migDb.db
+      .select()
+      .from(auditEvents)
+      .where(and(eq(auditEvents.entityId, sess1!.id), eq(auditEvents.action, 'SESSION_REVOKED')));
+    expect(events1).toHaveLength(1);
+
+    // 2. Audit insert failure after revocation -> session IS revoked, returns auditPersisted: false, sanitized stderr diagnostic
+    const [sess2] = await migDb.db
+      .insert(sessions)
+      .values({
+        userId: s01Id,
+        activeRoleContext: 'STUDENT',
+        tokenSha256: sha256Hex(`ra06-tok-2-${suffix}`),
+        expiresAt: new Date(Date.now() + 600_000),
+      })
+      .returning();
+    const ctx2 = { ...ctx1, sessionId: sess2!.id, tokenSha256: sess2!.tokenSha256 };
+    const failingDbClient = {
+      ...appDb,
+      db: {
+        update: appDb.db.update.bind(appDb.db),
+        insert: () => ({
+          values: async () => {
+            const err = new Error('sensitive-token-secret-should-not-log') as Error & { code: string };
+            err.code = '53300';
+            throw err;
+          },
+        }),
+      },
+    } as unknown as DatabaseClient;
+    const svcFail = new SessionService(env, failingDbClient);
+    const stderrChunks: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const res = await svcFail.revokeSession(ctx2, 'User signed out', `ra06-fail-${suffix}`);
+      expect(res).toEqual({ revoked: true, auditPersisted: false });
+    } finally {
+      process.stderr.write = origWrite;
+    }
+
+    const [sess2After] = await migDb.db.select().from(sessions).where(eq(sessions.id, sess2!.id));
+    expect(sess2After?.revokedAt).not.toBeNull();
+    const logStr = stderrChunks.join('');
+    expect(logStr).toContain('LOGOUT_AUDIT_PERSISTENCE_FAILED');
+    expect(logStr).toContain('53300');
+    expect(logStr).not.toContain('sensitive-token-secret');
+    expect(logStr).not.toContain('s01@demo.invalid');
   });
 });

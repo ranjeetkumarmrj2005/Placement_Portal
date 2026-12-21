@@ -205,6 +205,7 @@ export async function seedLocalReviewDemoFixtures(
 
       if (s01ExistingContact.length === 0) {
         const s01Rev = s01Profile?.registerRevision ?? 1;
+        const s01ContactRev = s01Profile?.contactRevision ?? 0;
         const s01CorrId = 'a0000000-0000-4000-8000-000000000431';
         const wbKey = 'WB-CORR-DEV-S01-PHONE';
 
@@ -222,6 +223,7 @@ export async function seedLocalReviewDemoFixtures(
               score_scale: null,
               proposed_value: '+919876540123',
               source_register_revision: s01Rev,
+              source_contact_revision: s01ContactRev,
             },
             evidenceRef: 'STU-ID-2026-S01',
             verifiedByUserId: adm01.id,
@@ -245,6 +247,7 @@ export async function seedLocalReviewDemoFixtures(
           semesterNumber: null,
           scoreScale: null,
           sourceRegisterRevision: s01Rev,
+          sourceContactRevision: s01ContactRev,
           currentValueSnapshot: s01Profile?.contactNumber ?? null,
           proposedValue: '+919876540123',
           reason: 'Primary mobile number changed; kindly update in official placement register.',

@@ -36,7 +36,8 @@ import { FormField } from '../components/ui/form-field.js';
 import { Input, Textarea } from '../components/ui/input.js';
 import { Separator } from '../components/ui/separator.js';
 import { EmptyState, LoadingState, UnavailableState } from '../components/ui/states.js';
-import { ApiClientError, portalApi } from '../lib/api.js';
+import { ApiClientError, portalApi, StaleAuthResponseError } from '../lib/api.js';
+import { getClientAuthEpoch } from '../lib/auth-sync.js';
 import { formatRoleCompensation } from '../lib/compensation.js';
 
 const IST_DATE_TIME = new Intl.DateTimeFormat('en-IN', {
@@ -174,10 +175,12 @@ export function StudentRecordsPage() {
   const triggerBtnRef = useRef<HTMLButtonElement>(null);
 
   const loadData = useCallback(async (seasonId?: string) => {
+    const startEpoch = getClientAuthEpoch();
     setLoading(true);
     setLoadError(null);
     try {
       const s = await portalApi.getSession();
+      if (getClientAuthEpoch() !== startEpoch) return;
       setSession(s);
       if (s.activeRoleContext !== 'STUDENT') {
         setLoadError({
@@ -187,6 +190,7 @@ export function StudentRecordsPage() {
         return;
       }
       const seasonList = await portalApi.listStudentSeasons();
+      if (getClientAuthEpoch() !== startEpoch) return;
       setSeasons(seasonList);
       const targetId = seasonId || seasonList.find((x) => x.status === 'OPEN')?.id || seasonList[0]?.id;
       if (!targetId) {
@@ -195,8 +199,10 @@ export function StudentRecordsPage() {
       }
       setSelectedSeasonId(targetId);
       const rec = await portalApi.getStudentRecords(targetId);
+      if (getClientAuthEpoch() !== startEpoch) return;
       setView(rec);
     } catch (err) {
+      if (err instanceof StaleAuthResponseError || getClientAuthEpoch() !== startEpoch) return;
       if (err instanceof ApiClientError) {
         setLoadError({ code: err.code, message: err.message });
       } else {
@@ -206,16 +212,17 @@ export function StudentRecordsPage() {
         });
       }
     } finally {
-      setLoading(false);
+      if (getClientAuthEpoch() === startEpoch) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     let active = true;
+    const startEpoch = getClientAuthEpoch();
     async function init() {
       try {
         const s = await portalApi.getSession();
-        if (!active) return;
+        if (!active || getClientAuthEpoch() !== startEpoch) return;
         setSession(s);
         if (s.activeRoleContext !== 'STUDENT') {
           setLoadError({
@@ -226,7 +233,7 @@ export function StudentRecordsPage() {
           return;
         }
         const seasonList = await portalApi.listStudentSeasons();
-        if (!active) return;
+        if (!active || getClientAuthEpoch() !== startEpoch) return;
         setSeasons(seasonList);
         const targetId = seasonList.find((x) => x.status === 'OPEN')?.id || seasonList[0]?.id;
         if (!targetId) {
@@ -236,10 +243,12 @@ export function StudentRecordsPage() {
         }
         setSelectedSeasonId(targetId);
         const rec = await portalApi.getStudentRecords(targetId);
-        if (!active) return;
+        if (!active || getClientAuthEpoch() !== startEpoch) return;
         setView(rec);
       } catch (err) {
-        if (!active) return;
+        if (!active || err instanceof StaleAuthResponseError || getClientAuthEpoch() !== startEpoch) {
+          return;
+        }
         if (err instanceof ApiClientError) setLoadError({ code: err.code, message: err.message });
         else {
           setLoadError({
@@ -248,7 +257,7 @@ export function StudentRecordsPage() {
           });
         }
       } finally {
-        if (active) setLoading(false);
+        if (active && getClientAuthEpoch() === startEpoch) setLoading(false);
       }
     }
     void init();
@@ -385,10 +394,19 @@ export function StudentRecordsPage() {
 
   const { signOutState, startSignOut, retrySignOut } = useSignOut({
     csrfToken: session?.csrfToken,
+    activeSession: session
+      ? { userId: session.user.id, activeRoleContext: session.activeRoleContext }
+      : null,
     onSessionCleared: () => {
       setSession(null);
       setSeasons([]);
       setView(null);
+      setDialogOpen(false);
+      setBanner(null);
+      setProposedValue('');
+      setReason('');
+      setEvidenceRef('');
+      setFormErrors({});
     },
   });
 

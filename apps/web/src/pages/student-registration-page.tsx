@@ -28,7 +28,8 @@ import { FormField } from '../components/ui/form-field.js';
 import { Input, Textarea } from '../components/ui/input.js';
 import { Separator } from '../components/ui/separator.js';
 import { EmptyState, LoadingState, UnavailableState } from '../components/ui/states.js';
-import { ApiClientError, portalApi } from '../lib/api.js';
+import { ApiClientError, portalApi, StaleAuthResponseError } from '../lib/api.js';
+import { getClientAuthEpoch } from '../lib/auth-sync.js';
 import { cn } from '../lib/utils.js';
 
 type StepId = 'details' | 'review' | 'receipt';
@@ -243,11 +244,13 @@ export function StudentRegistrationPage({
 
   const loadSeasonData = useCallback(
     async (seasonId?: string) => {
+      const startEpoch = getClientAuthEpoch();
       setLoading(true);
       setLoadError(null);
       setBanner(null);
       try {
         const activeSession = await portalApi.getSession();
+        if (getClientAuthEpoch() !== startEpoch) return;
         setSession(activeSession);
 
         if (activeSession.activeRoleContext !== 'STUDENT') {
@@ -261,6 +264,7 @@ export function StudentRegistrationPage({
         }
 
         const seasonList = await portalApi.listStudentSeasons();
+        if (getClientAuthEpoch() !== startEpoch) return;
         setSeasons(seasonList);
 
         const targetSeasonId =
@@ -276,8 +280,10 @@ export function StudentRegistrationPage({
 
         setSelectedSeasonId(targetSeasonId);
         const regView = await portalApi.getSeasonRegistration(targetSeasonId);
+        if (getClientAuthEpoch() !== startEpoch) return;
         applyView(regView);
       } catch (err) {
+        if (err instanceof StaleAuthResponseError || getClientAuthEpoch() !== startEpoch) return;
         if (err instanceof ApiClientError) {
           setLoadError({ code: err.code, message: err.message });
         } else {
@@ -287,7 +293,7 @@ export function StudentRegistrationPage({
           });
         }
       } finally {
-        setLoading(false);
+        if (getClientAuthEpoch() === startEpoch) setLoading(false);
       }
     },
     [applyView],
@@ -295,10 +301,11 @@ export function StudentRegistrationPage({
 
   useEffect(() => {
     let active = true;
+    const startEpoch = getClientAuthEpoch();
     async function init() {
       try {
         const activeSession = await portalApi.getSession();
-        if (!active) return;
+        if (!active || getClientAuthEpoch() !== startEpoch) return;
         setSession(activeSession);
 
         if (activeSession.activeRoleContext !== 'STUDENT') {
@@ -312,7 +319,7 @@ export function StudentRegistrationPage({
         }
 
         const seasonList = await portalApi.listStudentSeasons();
-        if (!active) return;
+        if (!active || getClientAuthEpoch() !== startEpoch) return;
         setSeasons(seasonList);
 
         const targetSeasonId =
@@ -326,10 +333,12 @@ export function StudentRegistrationPage({
 
         setSelectedSeasonId(targetSeasonId);
         const regView = await portalApi.getSeasonRegistration(targetSeasonId);
-        if (!active) return;
+        if (!active || getClientAuthEpoch() !== startEpoch) return;
         applyView(regView);
       } catch (err) {
-        if (!active) return;
+        if (!active || err instanceof StaleAuthResponseError || getClientAuthEpoch() !== startEpoch) {
+          return;
+        }
         if (err instanceof ApiClientError) {
           setLoadError({ code: err.code, message: err.message });
         } else {
@@ -339,7 +348,7 @@ export function StudentRegistrationPage({
           });
         }
       } finally {
-        if (active) setLoading(false);
+        if (active && getClientAuthEpoch() === startEpoch) setLoading(false);
       }
     }
     void init();
@@ -629,11 +638,15 @@ export function StudentRegistrationPage({
 
   const { signOutState, startSignOut, retrySignOut } = useSignOut({
     csrfToken: session?.csrfToken,
+    activeSession: session
+      ? { userId: session.user.id, activeRoleContext: session.activeRoleContext }
+      : null,
     onSessionCleared: () => {
       setSession(null);
       setSeasons([]);
       setView(null);
       setReceipt(null);
+      setBanner(null);
     },
     onSignedOutRedirect: onNavigateLogin,
   });

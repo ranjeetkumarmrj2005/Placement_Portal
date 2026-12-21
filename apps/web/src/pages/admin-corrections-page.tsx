@@ -13,7 +13,7 @@ import {
   Search,
   ShieldAlert,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSignOut } from '../components/auth/use-sign-out.js';
 import { PortalShell, type NavItem } from '../components/layout/portal-shell.js';
 import { Badge } from '../components/ui/badge.js';
@@ -32,7 +32,8 @@ import { FormField } from '../components/ui/form-field.js';
 import { Input, Textarea } from '../components/ui/input.js';
 import { Separator } from '../components/ui/separator.js';
 import { EmptyState, LoadingState, UnavailableState } from '../components/ui/states.js';
-import { ApiClientError, portalApi } from '../lib/api.js';
+import { ApiClientError, portalApi, StaleAuthResponseError } from '../lib/api.js';
+import { getClientAuthEpoch } from '../lib/auth-sync.js';
 import { cn } from '../lib/utils.js';
 
 const ADMIN_NAV: NavItem[] = [
@@ -89,6 +90,24 @@ function safeHttpsLink(raw: string | null): string | null {
   return /^https:\/\//i.test(raw) ? raw : null;
 }
 
+function hasMaterialRecordChange(a: ReviewerCorrectionItem, b: ReviewerCorrectionItem): boolean {
+  return (
+    a.version !== b.version ||
+    a.status !== b.status ||
+    a.currentRegisterRevision !== b.currentRegisterRevision ||
+    a.currentContactRevision !== b.currentContactRevision ||
+    a.currentLiveValue !== b.currentLiveValue ||
+    a.currentLiveScoreScale !== b.currentLiveScoreScale ||
+    a.currentValueSnapshot !== b.currentValueSnapshot ||
+    a.currentValueScaleSnapshot !== b.currentValueScaleSnapshot ||
+    a.proposedValue !== b.proposedValue ||
+    a.scoreScale !== b.scoreScale ||
+    a.isStaleSource !== b.isStaleSource ||
+    a.isWritebackStale !== b.isWritebackStale ||
+    a.writebackIdempotencyKey !== b.writebackIdempotencyKey
+  );
+}
+
 type StatusFilter = 'ALL' | ReviewerCorrectionItem['status'];
 
 export function AdminCorrectionsPage() {
@@ -123,58 +142,175 @@ export function AdminCorrectionsPage() {
   const [confirmStaleReview, setConfirmStaleReview] = useState(false);
 
   const [actionError, setActionError] = useState<string | null>(null);
+  const [conflictLockedIds, setConflictLockedIds] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
 
-  const loadQueue = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const s = await portalApi.getSession();
-      setSession(s);
-      if (s.activeRoleContext !== 'ADMIN') {
-        setLoadError({
-          code: 'INSUFFICIENT_ROLE',
-          message:
-            'Academic record correction review currently requires an active Administrator session.',
-        });
-        return;
+  // Shared monotonic event sequence for queue GET starts and conflict occurrences (RA-02).
+  // A conflict lock recorded at `cSeq` may only be cleared by a successful, authoritative
+  // queue response whose request started strictly AFTER `cSeq` (`reqSeq > cSeq`) and
+  // actually returned that correction ID.
+  const mountedRef = useRef(true);
+  const seqRef = useRef(0);
+  const latestStartedQueueSeqRef = useRef(0);
+  const latestAcceptedQueueSeqRef = useRef(0);
+  const conflictSeqByIdRef = useRef<Map<string, number>>(new Map());
+  const itemsRef = useRef<ReviewerCorrectionItem[]>([]);
+  const selectedRef = useRef<ReviewerCorrectionItem | null>(null);
+  const busyRef = useRef(false);
+
+  const conflictLocked = Boolean(selected && conflictLockedIds.has(selected.id));
+
+  const syncConflictLockedState = useCallback(() => {
+    const next = new Set(conflictSeqByIdRef.current.keys());
+    setConflictLockedIds((prev) => {
+      if (prev.size === next.size) {
+        let same = true;
+        for (const id of next) {
+          if (!prev.has(id)) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return prev;
       }
-      const list = await portalApi.listReviewCorrections();
-      setItems(list);
-    } catch (err) {
-      if (err instanceof ApiClientError) setLoadError({ code: err.code, message: err.message });
-      else {
-        setLoadError({
-          code: 'LOAD_FAILED',
-          message: 'Unable to load the correction review queue.',
-        });
-      }
-    } finally {
-      setLoading(false);
-    }
+      return next;
+    });
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    async function init() {
+  const resetReviewDialogState = useCallback(() => {
+    selectedRef.current = null;
+    setSelected(null);
+    setDecisionMode(null);
+    setReviewReason('');
+    setAckStale(false);
+    setConfirmDecision(false);
+    setAckId('');
+    setAckRev('');
+    setStaleAction('REISSUE_PENDING_APPROVAL');
+    setStaleReason('');
+    setConfirmStaleReview(false);
+    setActionError(null);
+  }, []);
+
+  const lockCorrectionId = useCallback(
+    (id: string) => {
+      const conflictSeq = ++seqRef.current;
+      conflictSeqByIdRef.current.set(id, conflictSeq);
+      syncConflictLockedState();
+    },
+    [syncConflictLockedState],
+  );
+
+  function isConflictError(err: unknown): boolean {
+    if (!(err instanceof ApiClientError)) return false;
+    return (
+      err.status === 409 ||
+      /STALE|CONFLICT|REGISTER_STATE_CHANGED|VERSION_CONFLICT|ALREADY_DECIDED/i.test(err.code ?? '')
+    );
+  }
+
+  const runQueueFetch = useCallback(
+    async (options?: { preserveBanner?: boolean }) => {
+      const startEpoch = getClientAuthEpoch();
+      const reqSeq = ++seqRef.current;
+      latestStartedQueueSeqRef.current = reqSeq;
       try {
         const s = await portalApi.getSession();
-        if (!active) return;
+        if (
+          !mountedRef.current ||
+          getClientAuthEpoch() !== startEpoch ||
+          reqSeq !== latestStartedQueueSeqRef.current
+        ) {
+          return;
+        }
         setSession(s);
         if (s.activeRoleContext !== 'ADMIN') {
+          itemsRef.current = [];
+          setItems([]);
+          resetReviewDialogState();
           setLoadError({
             code: 'INSUFFICIENT_ROLE',
             message:
               'Academic record correction review currently requires an active Administrator session.',
           });
-          setLoading(false);
           return;
         }
         const list = await portalApi.listReviewCorrections();
-        if (!active) return;
-        setItems(list);
+        if (
+          !mountedRef.current ||
+          getClientAuthEpoch() !== startEpoch ||
+          reqSeq !== latestStartedQueueSeqRef.current ||
+          reqSeq <= latestAcceptedQueueSeqRef.current
+        ) {
+          return;
+        }
+        latestAcceptedQueueSeqRef.current = reqSeq;
+
+        const prevItemsById = new Map(itemsRef.current.map((item) => [item.id, item]));
+        const retrievedIds = new Set(list.map((item) => item.id));
+        const unlockedIds: string[] = [];
+
+        // Release a conflict lock ONLY when this accepted request started strictly
+        // after that correction's latest conflict AND actually retrieved the correction.
+        for (const [id, conflictSeq] of Array.from(conflictSeqByIdRef.current.entries())) {
+          if (reqSeq > conflictSeq && retrievedIds.has(id)) {
+            conflictSeqByIdRef.current.delete(id);
+            unlockedIds.push(id);
+          }
+        }
+
+        // Preserve previously displayed snapshots for any correction whose conflict
+        // occurred at or after this request started so pre-conflict GETs cannot
+        // downgrade or hide a conflicted item.
+        const nextItems = list.map((incoming) => {
+          const activeLockSeq = conflictSeqByIdRef.current.get(incoming.id);
+          if (activeLockSeq !== undefined && reqSeq <= activeLockSeq) {
+            return prevItemsById.get(incoming.id) ?? incoming;
+          }
+          return incoming;
+        });
+        for (const [id, activeLockSeq] of conflictSeqByIdRef.current.entries()) {
+          if (reqSeq <= activeLockSeq && !retrievedIds.has(id)) {
+            const existing = prevItemsById.get(id);
+            if (existing) nextItems.push(existing);
+          }
+        }
+
+        itemsRef.current = nextItems;
+        setItems(nextItems);
+        syncConflictLockedState();
+
+        const currentSelected = selectedRef.current;
+        if (currentSelected) {
+          const freshSelected = nextItems.find((item) => item.id === currentSelected.id);
+          if (
+            unlockedIds.includes(currentSelected.id) ||
+            !freshSelected ||
+            hasMaterialRecordChange(currentSelected, freshSelected)
+          ) {
+            resetReviewDialogState();
+          }
+        }
+
+        if (unlockedIds.length > 0 && !options?.preserveBanner) {
+          setBanner({
+            tone: 'info',
+            title: 'Fresh record loaded',
+            message:
+              unlockedIds.length === 1
+                ? 'Updated correction data has been retrieved. Open and review the latest values before submitting.'
+                : `Updated data for ${unlockedIds.length} corrections has been retrieved. Open and review the latest values before submitting.`,
+          });
+        }
       } catch (err) {
-        if (!active) return;
+        if (
+          !mountedRef.current ||
+          err instanceof StaleAuthResponseError ||
+          getClientAuthEpoch() !== startEpoch ||
+          reqSeq !== latestStartedQueueSeqRef.current
+        ) {
+          return;
+        }
         if (err instanceof ApiClientError) setLoadError({ code: err.code, message: err.message });
         else {
           setLoadError({
@@ -183,14 +319,40 @@ export function AdminCorrectionsPage() {
           });
         }
       } finally {
-        if (active) setLoading(false);
+        if (
+          mountedRef.current &&
+          getClientAuthEpoch() === startEpoch &&
+          reqSeq === latestStartedQueueSeqRef.current
+        ) {
+          setLoading(false);
+        }
       }
-    }
-    void init();
+    },
+    [resetReviewDialogState, syncConflictLockedState],
+  );
+
+  const loadQueue = useCallback(
+    async (options?: { preserveBanner?: boolean }) => {
+      setLoading(true);
+      setLoadError(null);
+      await runQueueFetch(options);
+    },
+    [runQueueFetch],
+  );
+
+  useEffect(() => {
+    let active = true;
+    mountedRef.current = true;
+    queueMicrotask(() => {
+      if (active && mountedRef.current) {
+        void runQueueFetch();
+      }
+    });
     return () => {
       active = false;
+      mountedRef.current = false;
     };
-  }, []);
+  }, [runQueueFetch]);
 
   const counts = useMemo(
     () => ({
@@ -226,6 +388,7 @@ export function AdminCorrectionsPage() {
   }
 
   function openItem(item: ReviewerCorrectionItem) {
+    selectedRef.current = item;
     setSelected(item);
     setDecisionMode(null);
     setReviewReason('');
@@ -240,7 +403,12 @@ export function AdminCorrectionsPage() {
   }
 
   async function submitDecision() {
-    if (!session || !selected || !decisionMode || busy) return;
+    if (!session || !selected || !decisionMode || busyRef.current) return;
+    const targetId = selected.id;
+    if (conflictSeqByIdRef.current.has(targetId)) {
+      setActionError('Submission is locked until you reload and review the fresh record.');
+      return;
+    }
     if (reviewReason.trim().length < 10) {
       setActionError('Provide a clear review reason (at least 10 characters).');
       return;
@@ -250,23 +418,40 @@ export function AdminCorrectionsPage() {
       return;
     }
     if (decisionMode === 'APPROVE' && selected.isStaleSource && !ackStale) {
-      setActionError('Acknowledge the newer register revision before approving this request.');
+      setActionError(
+        selectedMetadataOnlyMissing
+          ? 'Confirm that you reviewed the current live value despite the missing historical baseline before approving.'
+          : 'Acknowledge the newer revision before approving this request.',
+      );
       return;
     }
+    const startEpoch = getClientAuthEpoch();
+    busyRef.current = true;
     setBusy(true);
     setActionError(null);
     try {
       await portalApi.decideCorrection(
-        selected.id,
+        targetId,
         {
           decision: decisionMode,
           expectedVersion: selected.version,
           reviewReason: reviewReason.trim(),
           acknowledgeStaleSource: selected.isStaleSource && ackStale ? true : undefined,
+          expectedRegisterRevision:
+            decisionMode === 'APPROVE' ? selected.currentRegisterRevision : undefined,
+          expectedContactRevision:
+            decisionMode === 'APPROVE' && isContactCorrectionField(selected.fieldName)
+              ? selected.currentContactRevision
+              : undefined,
+          expectedLiveScoreScale:
+            decisionMode === 'APPROVE' && isScoreCorrectionField(selected.fieldName)
+              ? selected.currentLiveScoreScale
+              : undefined,
         },
         session.csrfToken,
       );
-      setSelected(null);
+      if (!mountedRef.current || getClientAuthEpoch() !== startEpoch) return;
+      resetReviewDialogState();
       setBanner({
         tone: decisionMode === 'APPROVE' ? 'warning' : 'info',
         title:
@@ -278,18 +463,32 @@ export function AdminCorrectionsPage() {
             ? 'This update is approved and queued for the official academic register. The student’s official record remains unchanged until the register update is confirmed.'
             : 'The student can review your feedback privately. No official record was changed.',
       });
-      await loadQueue();
+      await loadQueue({ preserveBanner: true });
     } catch (err) {
-      setActionError(
-        err instanceof ApiClientError ? err.message : 'Unable to record your decision right now.',
-      );
+      if (!mountedRef.current || getClientAuthEpoch() !== startEpoch) return;
+      if (isConflictError(err)) lockCorrectionId(targetId);
+      if (selectedRef.current?.id === targetId) {
+        setActionError(
+          err instanceof ApiClientError ? err.message : 'Unable to record your decision right now.',
+        );
+      }
     } finally {
-      setBusy(false);
+      if (getClientAuthEpoch() === startEpoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
     }
   }
 
   async function submitAck() {
-    if (!session || !selected || !selected.writebackIdempotencyKey || busy) return;
+    if (!session || !selected || !selected.writebackIdempotencyKey || busyRef.current) {
+      return;
+    }
+    const targetId = selected.id;
+    if (conflictSeqByIdRef.current.has(targetId)) {
+      setActionError('Submission is locked until you reload and review the fresh record.');
+      return;
+    }
     const revNum = Number(ackRev);
     if (!ackId.trim() || ackId.trim().length < 3) {
       setActionError('Enter a valid register confirmation ID (at least 3 characters).');
@@ -301,11 +500,13 @@ export function AdminCorrectionsPage() {
       );
       return;
     }
+    const startEpoch = getClientAuthEpoch();
+    busyRef.current = true;
     setBusy(true);
     setActionError(null);
     try {
       await portalApi.acknowledgeWriteback(
-        selected.id,
+        targetId,
         {
           expectedVersion: selected.version,
           writebackIdempotencyKey: selected.writebackIdempotencyKey,
@@ -314,26 +515,39 @@ export function AdminCorrectionsPage() {
         },
         session.csrfToken,
       );
-      setSelected(null);
+      if (!mountedRef.current || getClientAuthEpoch() !== startEpoch) return;
+      resetReviewDialogState();
       setBanner({
         tone: 'success',
         title: 'Official register update confirmed',
         message: `Updated the official record to revision ${revNum}. Earlier semester records, registration receipts, and approved drive rosters remain preserved.`,
       });
-      await loadQueue();
+      await loadQueue({ preserveBanner: true });
     } catch (err) {
-      setActionError(
-        err instanceof ApiClientError
-          ? err.message
-          : 'Unable to confirm the official register update.',
-      );
+      if (!mountedRef.current || getClientAuthEpoch() !== startEpoch) return;
+      if (isConflictError(err)) lockCorrectionId(targetId);
+      if (selectedRef.current?.id === targetId) {
+        setActionError(
+          err instanceof ApiClientError
+            ? err.message
+            : 'Unable to confirm the official register update.',
+        );
+      }
     } finally {
-      setBusy(false);
+      if (getClientAuthEpoch() === startEpoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
     }
   }
 
   async function submitStaleResolution() {
-    if (!session || !selected || busy) return;
+    if (!session || !selected || busyRef.current) return;
+    const targetId = selected.id;
+    if (conflictSeqByIdRef.current.has(targetId)) {
+      setActionError('Submission is locked until you reload and review the fresh record.');
+      return;
+    }
     if (staleReason.trim().length < 10) {
       setActionError('Provide a clear resolution reason (at least 10 characters).');
       return;
@@ -344,11 +558,13 @@ export function AdminCorrectionsPage() {
       );
       return;
     }
+    const startEpoch = getClientAuthEpoch();
+    busyRef.current = true;
     setBusy(true);
     setActionError(null);
     try {
       const res = await portalApi.resolveStaleCorrection(
-        selected.id,
+        targetId,
         {
           expectedVersion: selected.version,
           action: staleAction,
@@ -357,7 +573,8 @@ export function AdminCorrectionsPage() {
         },
         session.csrfToken,
       );
-      setSelected(null);
+      if (!mountedRef.current || getClientAuthEpoch() !== startEpoch) return;
+      resetReviewDialogState();
       setBanner({
         tone: 'info',
         title:
@@ -369,29 +586,86 @@ export function AdminCorrectionsPage() {
             ? 'The obsolete pending update is preserved in history. A fresh request bound to the latest official record is now waiting in Pending Review for independent approval or rejection.'
             : 'The obsolete pending update is preserved in history and the student may submit a fresh correction request if still needed.',
       });
-      await loadQueue();
+      await loadQueue({ preserveBanner: true });
     } catch (err) {
-      setActionError(
-        err instanceof ApiClientError
-          ? err.message
-          : 'Unable to resolve this stale pending update right now.',
-      );
+      if (!mountedRef.current || getClientAuthEpoch() !== startEpoch) return;
+      if (isConflictError(err)) lockCorrectionId(targetId);
+      if (selectedRef.current?.id === targetId) {
+        setActionError(
+          err instanceof ApiClientError
+            ? err.message
+            : 'Unable to resolve this stale pending update right now.',
+        );
+      }
     } finally {
-      setBusy(false);
+      if (getClientAuthEpoch() === startEpoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
     }
   }
 
   const { signOutState, startSignOut, retrySignOut } = useSignOut({
     csrfToken: session?.csrfToken,
+    activeSession: session
+      ? { userId: session.user.id, activeRoleContext: session.activeRoleContext }
+      : null,
     onSessionCleared: () => {
+      seqRef.current += 1;
+      latestStartedQueueSeqRef.current = seqRef.current;
+      latestAcceptedQueueSeqRef.current = seqRef.current;
+      conflictSeqByIdRef.current.clear();
+      itemsRef.current = [];
+      busyRef.current = false;
+      setBusy(false);
       setSession(null);
       setItems([]);
-      setSelected(null);
+      resetReviewDialogState();
+      setBanner(null);
+      setLoadError(null);
+      setLoading(false);
+      setConflictLockedIds(new Set());
     },
   });
 
   const isSelfSelected = Boolean(
     selected && session && selected.studentUserId === session.user.id,
+  );
+  const selectedHasRegisterChange = Boolean(
+    selected && selected.currentRegisterRevision !== selected.sourceRegisterRevision,
+  );
+  const selectedHasContactChange = Boolean(
+    selected &&
+      isContactCorrectionField(selected.fieldName) &&
+      selected.sourceContactRevision !== null &&
+      selected.currentContactRevision !== null &&
+      selected.currentContactRevision !== selected.sourceContactRevision,
+  );
+  const selectedHasConfirmedScaleChange = Boolean(
+    selected &&
+      isScoreCorrectionField(selected.fieldName) &&
+      selected.currentValueScaleSnapshot !== null &&
+      selected.currentLiveScoreScale !== null &&
+      selected.currentLiveScoreScale !== selected.currentValueScaleSnapshot,
+  );
+  const selectedMissingContactBaseline = Boolean(
+    selected &&
+      isContactCorrectionField(selected.fieldName) &&
+      selected.sourceContactRevision === null,
+  );
+  const selectedMissingScaleBaseline = Boolean(
+    selected &&
+      isScoreCorrectionField(selected.fieldName) &&
+      selected.currentValueSnapshot !== null &&
+      selected.currentValueScaleSnapshot === null,
+  );
+  const selectedMetadataOnlyMissing = Boolean(
+    selected &&
+      selected.isStaleSource &&
+      !selectedHasRegisterChange &&
+      !selectedHasContactChange &&
+      !selectedHasConfirmedScaleChange &&
+      (selectedMissingContactBaseline || selectedMissingScaleBaseline),
   );
 
   return (
@@ -684,7 +958,10 @@ export function AdminCorrectionsPage() {
           </section>
 
           {/* Review & Register Sync Dialog */}
-          <Dialog open={Boolean(selected)} onOpenChange={(o) => !o && !busy && setSelected(null)}>
+          <Dialog
+            open={Boolean(selected)}
+            onOpenChange={(o) => !o && !busy && !busyRef.current && resetReviewDialogState()}
+          >
             <DialogContent className="flex max-h-[calc(100dvh-2rem)] max-w-2xl flex-col overflow-hidden p-5 sm:p-6">
               {selected ? (
                 <>
@@ -700,9 +977,33 @@ export function AdminCorrectionsPage() {
                   </DialogHeader>
 
                   <div className="mt-2 min-h-0 flex-1 space-y-4 overflow-y-auto py-1 pr-1">
-                    {actionError ? (
+                    {actionError || conflictLocked ? (
                       <AlertBanner tone="danger" title="Action blocked">
-                        {actionError}
+                        <p>
+                          {actionError ??
+                            'This request hit a conflict earlier. Reload the fresh record before submitting a decision.'}
+                        </p>
+                        {conflictLocked ? (
+                          <p className="mt-1 text-xs">
+                            Submission is locked until you reload and review the fresh record.
+                          </p>
+                        ) : null}
+                        {conflictLocked || (actionError && /reload|changed|revision/i.test(actionError)) ? (
+                          <div className="mt-2">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => {
+                                resetReviewDialogState();
+                                // Keep conflict locks until an eligible post-conflict retrieval succeeds!
+                                void loadQueue();
+                              }}
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Reload Fresh Record</span>
+                            </Button>
+                          </div>
+                        ) : null}
                       </AlertBanner>
                     ) : null}
 
@@ -714,19 +1015,26 @@ export function AdminCorrectionsPage() {
                     ) : null}
 
                     {selected.isStaleSource ? (
-                      <AlertBanner tone="warning" title="Official record updated since request">
-                        {selected.currentRegisterRevision !== selected.sourceRegisterRevision
-                          ? `This request referenced Revision ${selected.sourceRegisterRevision}, but the current official record is at Revision ${selected.currentRegisterRevision}. Compare carefully before deciding.`
-                          : selected.sourceContactRevision !== null &&
-                              selected.currentContactRevision !== null &&
-                              selected.currentContactRevision !== selected.sourceContactRevision
+                      <AlertBanner
+                        tone="warning"
+                        title={
+                          selectedMetadataOnlyMissing
+                            ? 'Historical baseline not recorded'
+                            : 'Official record updated since request'
+                        }
+                      >
+                        {selectedHasRegisterChange
+                          ? `The academic register moved from Revision ${selected.sourceRegisterRevision} to Revision ${selected.currentRegisterRevision}. Compare carefully before deciding.`
+                          : selectedHasContactChange
                             ? `Contact details changed since this request (contact rev ${selected.sourceContactRevision} → ${selected.currentContactRevision}). Compare carefully before deciding.`
-                            : selected.currentValueScaleSnapshot !== null &&
-                                selected.currentLiveScoreScale !== null &&
-                                selected.currentLiveScoreScale !== selected.currentValueScaleSnapshot
+                            : selectedHasConfirmedScaleChange
                               ? `The recorded score scale changed since this request (${selected.currentValueScaleSnapshot} → ${selected.currentLiveScoreScale}). Compare carefully before deciding.`
-                              : selected.staleReason ??
-                                'The underlying official record changed since this request was submitted. Compare carefully before deciding.'}
+                              : selectedMissingContactBaseline
+                                ? 'This legacy contact correction lacks a recorded contact revision baseline. No contact revision change is confirmed, so verify the current live contact value below before deciding.'
+                                : selectedMissingScaleBaseline
+                                  ? 'This legacy score correction lacks a recorded original score scale. No record revision change is confirmed, so compare the original, live, and requested values carefully before deciding.'
+                                  : selected.staleReason ??
+                                    'The underlying official record changed since this request was submitted. Compare carefully before deciding.'}
                       </AlertBanner>
                     ) : null}
 
@@ -734,9 +1042,10 @@ export function AdminCorrectionsPage() {
                     <div className="grid gap-3 rounded-md border border-civic-border-soft bg-civic-surface-subtle p-3.5 text-sm sm:grid-cols-3">
                       <div>
                         <p className="text-[11px] font-bold uppercase tracking-wide text-civic-subtle-text">
-                          {isContactCorrectionField(selected.fieldName) &&
-                          selected.sourceContactRevision !== null
-                            ? `At Request (Contact Rev ${selected.sourceContactRevision} · Reg Rev ${selected.sourceRegisterRevision})`
+                          {isContactCorrectionField(selected.fieldName)
+                            ? selected.sourceContactRevision !== null
+                              ? `At Request (Contact Rev ${selected.sourceContactRevision} · Reg Rev ${selected.sourceRegisterRevision})`
+                              : `At Request (Contact Rev not recorded · Reg Rev ${selected.sourceRegisterRevision})`
                             : `At Request (Academic Reg Rev ${selected.sourceRegisterRevision})`}
                         </p>
                         <p className="mt-1 font-medium text-civic-muted tabular-nums">
@@ -749,8 +1058,7 @@ export function AdminCorrectionsPage() {
                       </div>
                       <div>
                         <p className="text-[11px] font-bold uppercase tracking-wide text-civic-subtle-text">
-                          {isContactCorrectionField(selected.fieldName) &&
-                          selected.sourceContactRevision !== null
+                          {isContactCorrectionField(selected.fieldName)
                             ? `Current Live (Contact Rev ${selected.currentContactRevision} · Reg Rev ${selected.currentRegisterRevision})`
                             : `Current Live (Academic Reg Rev ${selected.currentRegisterRevision})`}
                         </p>
@@ -913,11 +1221,15 @@ export function AdminCorrectionsPage() {
                                     className="mt-0.5"
                                   />
                                   <span>
-                                    {isContactCorrectionField(selected.fieldName) &&
-                                    selected.sourceContactRevision !== null &&
-                                    selected.currentContactRevision !== selected.sourceContactRevision
+                                    {selectedHasContactChange
                                       ? `I reviewed the newer contact value (Contact Rev ${selected.currentContactRevision}; Academic Reg Rev ${selected.currentRegisterRevision}) and still want to queue this update for official register confirmation.`
-                                      : `I reviewed the newer official value (Academic Reg Rev ${selected.currentRegisterRevision}) and still want to queue this update for official register confirmation.`}
+                                      : selectedHasRegisterChange
+                                        ? `I reviewed the newer academic register value (Academic Reg Rev ${selected.currentRegisterRevision}) and still want to queue this update for official register confirmation.`
+                                        : selectedMissingContactBaseline
+                                          ? `I reviewed the current live contact value (Contact Rev ${selected.currentContactRevision}; Academic Reg Rev ${selected.currentRegisterRevision}) despite the missing historical contact baseline and want to queue this update for official register confirmation.`
+                                          : selectedMissingScaleBaseline
+                                            ? `I reviewed the current academic value (Academic Reg Rev ${selected.currentRegisterRevision}) despite the missing historical score scale and want to queue this update for official register confirmation.`
+                                            : `I reviewed the current official value (Academic Reg Rev ${selected.currentRegisterRevision}) and still want to queue this update for official register confirmation.`}
                                   </span>
                                 </label>
                               ) : null}
@@ -950,7 +1262,13 @@ export function AdminCorrectionsPage() {
                               <p className="text-xs font-bold uppercase tracking-wide text-status-warning-fg">
                                 Resolve Stale Pending Update
                               </p>
-                              <Badge tone="warning">Blocked — Record Changed</Badge>
+                              <Badge tone="warning">
+                                {selectedMissingContactBaseline &&
+                                !selectedHasRegisterChange &&
+                                !selectedHasContactChange
+                                  ? 'Needs Baseline Review'
+                                  : 'Blocked — Record Changed'}
+                              </Badge>
                             </div>
                             <p className="text-xs text-civic-ink">
                               {selected.staleReason ??
@@ -1115,14 +1433,18 @@ export function AdminCorrectionsPage() {
                   </div>
 
                   <DialogFooter className="mt-4 shrink-0 flex-col-reverse gap-2 sm:mt-6 sm:flex-row">
-                    <Button variant="secondary" disabled={busy} onClick={() => setSelected(null)}>
+                    <Button
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => resetReviewDialogState()}
+                    >
                       Close
                     </Button>
                     {selected.status === 'SUBMITTED' && decisionMode && !isSelfSelected ? (
                       <Button
                         variant={decisionMode === 'APPROVE' ? 'primary' : 'destructive'}
                         loading={busy}
-                        disabled={busy}
+                        disabled={busy || conflictLocked}
                         onClick={() => void submitDecision()}
                       >
                         {decisionMode === 'APPROVE' ? 'Confirm Approval' : 'Confirm Rejection'}
@@ -1133,7 +1455,7 @@ export function AdminCorrectionsPage() {
                         <Button
                           variant="primary"
                           loading={busy}
-                          disabled={busy}
+                          disabled={busy || conflictLocked}
                           onClick={() => void submitStaleResolution()}
                         >
                           {staleAction === 'REISSUE_PENDING_APPROVAL'
@@ -1144,7 +1466,7 @@ export function AdminCorrectionsPage() {
                         <Button
                           variant="primary"
                           loading={busy}
-                          disabled={busy}
+                          disabled={busy || conflictLocked}
                           onClick={() => void submitAck()}
                         >
                           Confirm Register Update

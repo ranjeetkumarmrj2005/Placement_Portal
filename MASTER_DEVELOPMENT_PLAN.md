@@ -1,13 +1,21 @@
 # NIT Delhi placement portal — Master development plan
 
-> **Project status** · Stage 4 completed · Midpoint checkpoint (50.0%) · 20 December 2026  
-> **Current stage** · Stage 4 — Identity and records (COMPLETED — 4/4)  
-> **Active task** · None (midpoint checkpoint; Stage 5 not started)  
-> **Next task** · 5.1 — Prepare a drive (awaiting independent audit & explicit start approval)  
-> **Last accepted task** · 4.4 — Manage resume links (20 Dec 2026)  
-> **Portal progress** · 20 of 40 completed (50.0%) · 5 of 10 stages completed  
-> **PlaceD progress** · Tracked independently in the PlaceD workspace (dependency milestones referenced in Section 14)  
-> **Blockers** · None blocking `3.1` decision review. Outstanding tracked items: real human participant usability sessions (`docs/USER_REVIEW.md` §5, `U-01`–`U-04`), formal keyboard/contrast/assistive-technology accessibility verification (`3.4`, `8.2` — no WCAG compliance claimed), and institutional decisions (`Q01–Q19`, notably `Q09`/`Q14`) in Section 13.  
+> **Project status** · Stage 4 completed · Midpoint verified checkpoint (`v0.4.2-midpoint-verified`, 50.0%) · 21 December 2026
+>
+> **Current stage** · Stage 4 — Identity and records (COMPLETED — 4/4)
+>
+> **Active task** · None (midpoint remediation closed & independently verified; Stage 5 not started)
+>
+> **Next task** · 5.1 — Prepare a drive (awaiting explicit Stage 5 start approval)
+>
+> **Last accepted task** · 4.4 — Manage resume links (20 Dec 2026) · Midpoint remediation closure accepted (21 Dec 2026)
+>
+> **Portal progress** · 20 of 40 completed (50.0%) · 5 of 10 stages completed (Stages 0–4)
+>
+> **PlaceD progress** · Tracked independently in the PlaceD workspace (dependency milestones referenced in Section 14)
+>
+> **Readiness & open items** · **Local synthetic Stage 5:** ready (unstarted; PlaceD strictly separate). **Production:** **NOT READY**. Outstanding tracked items: deferred **`RA-06`** (logout audit durability across post-commit crashes under Tasks `8.3`/`9.2`), real human participant usability sessions (`docs/USER_REVIEW.md` §5, `U-01`–`U-04`), formal keyboard/contrast/assistive-technology accessibility verification (`3.4`, `8.2` — no WCAG compliance claimed), dev-only `GHSA-67mh-4wv8-2f99`, and institutional decisions (`Q01–Q19`, notably `Q09`/`Q14`) in Section 13.
+>
 > **Milestone** · Demonstrate one complete drive to the T&P Officer, then run a small supervised pilot.
 
 This is a working plan for an independent project. The name is provisional. No institutional endorsement, live deployment or authorization to process student records is implied. PlaceM is paused. Its tasks, paths, approvals and code history belong to a separate project.
@@ -565,6 +573,7 @@ Also test two simultaneous submissions, expired links, wrong-drive imports, driv
 | An applicant loses connection at the deadline | Check for an existing receipt and use the recorded server time. |
 | A coordinator notices a wrong recipient or a privacy incident | Pause sending, preserve evidence, alert the responsible operator and use the approved recovery process. |
 | Dev-only `drizzle-kit` transitive advisory (`GHSA-67mh-4wv8-2f99`, `esbuild <=0.24.2` + 2 deprecated `@esbuild-kit/*` packages) | Track as dev-only risk (`pnpm audit --prod`: `0` vulnerabilities). Never expose `drizzle-kit` studio/dev servers beyond loopback; never bundle devDependencies in runtime images; re-audit on future `drizzle-kit` upgrades. |
+| Deferred `RA-06` logout audit durability across post-commit process crashes | Current implementation revokes immediately, suppresses duplicates, and emits a sanitized `stderr` diagnostic. Before production rollout, add durable outbox/reconciliation under Tasks `8.3` and `9.2`. |
 
 ## 13. Open decisions
 
@@ -618,6 +627,7 @@ All items below (`Q01–Q19`) are **PENDING CONFIRMATION**. Items marked with a 
 | 19 Dec 2026 | Accept final verification of Task `4.2` (**CONFIRMED**) | Project owner | Task `4.2` completed (`18/40`, `45.0%`, incl. migration `0007` immutable receipt snapshot); `Q03`/`Q12` remain `PENDING CONFIRMATION`; proceed to Task `4.3` (read-only academic/offer view, focused academic record correction requests, authorized Admin review queue, writeback sync separation, and impacted-drive awareness; Coordinator delegation awaits `Q02`; Excel bulk sync deferred to reuse hardened `5.2` parser). |
 | 20 Dec 2026 | Accept final `placemd_dev` verification of Task `4.3` (**CONFIRMED**) | Project owner | Task `4.3` completed (`19/40`, `47.5%`, incl. migration `0009` overlap guard & `local-review` screenshots); `Q02`/`Q03` remain `PENDING CONFIRMATION`; proceed to Task `4.4` (student-facing resume management, HTTPS URL validation, append-only version history, honest format classification pending `Q14`, and unified Student navigation). |
 | 20 Dec 2026 | Accept final Task `4.4` report & close Stage `4` (**CONFIRMED**) | Project owner | Task `4.4` and Stage `4` completed (`4/4` tasks; overall `20/40`, `50.0%`, `5/10` stages completed). Pause at midpoint checkpoint for private GitHub checkpoint & independent technical audit before Stage `5`; `Q01–Q19` (incl. `Q14`/`Q16`) and documented risks remain open. |
+| 21 Dec 2026 | Accept midpoint remediation closure & authorize local verified checkpoint `v0.4.2-midpoint-verified` (**CONFIRMED**, separate from independent verification) | Project owner (following independent GPT-6.3 Astra `RA02_FINAL_VERIFICATION.md`: `READY FOR LOCAL GIT CHECKPOINT`) | Original `15/15` confirmed midpoint findings remediated across accepted Batches `1–3`; re-audit, post-re-audit corrections, and final focused verification completed (`RA-01`, `RA-02` incl. queue-response race, `RA-03` **VERIFIED RESOLVED**; `RA-04` **VERIFIED RESOLVED** within tested scope; `RA-05` setup verified and packaged in this checkpoint; `RA-06` deferred production requirement under Tasks `8.3`/`9.2`). Local synthetic Stage `5` ready (unstarted); **production NOT READY**; `20/40` (`50.0%`), `5/10` stages completed, `Q01–Q19` pending, PlaceD separate. |
 
 Record new decisions here with their basis and affected tasks. Keep earlier decisions when a later one supersedes them.
 
@@ -717,7 +727,7 @@ The detailed task rows below are authoritative for project progress. Update the 
 |---|---|---|---|
 | `8.1` | Run the full scenario | NOT STARTED | — |
 | `8.2` | Check usability and accessibility | NOT STARTED | — |
-| `8.3` | Rehearse failure and recovery | NOT STARTED | — |
+| `8.3` | Rehearse failure and recovery | NOT STARTED | Includes deferred `RA-06` logout audit durability outbox/reconciliation design & rehearsal. |
 | `8.4` | Prepare the T&P Officer demo | NOT STARTED | — |
 
 ### Stage 9 — One-drive pilot
@@ -725,7 +735,7 @@ The detailed task rows below are authoritative for project progress. Update the 
 | Task | Deliverable | Status | Evidence or blocker |
 |---|---|---|---|
 | `9.1` | Set pilot boundaries | NOT STARTED | — |
-| `9.2` | Connect approved services | NOT STARTED | — |
+| `9.2` | Connect approved services | NOT STARTED | Includes deferred `RA-06` logout audit durability production requirement before live pilot. |
 | `9.3` | Run a shadow comparison | NOT STARTED | — |
 | `9.4` | Pilot and evaluate | NOT STARTED | — |
 
@@ -744,12 +754,12 @@ The detailed task rows below are authoritative for project progress. Update the 
 
 | Handover item | Current record |
 |---|---|
-| Last accepted work | **4.4 — Manage resume links** & **Stage 4 — Identity and records** (`COMPLETED`, Accepted 20 Dec 2026) |
-| Active work | **None — midpoint remediation checkpoint (`20/40`, `50.0%`, `5/10` stages completed; all `15/15` audit findings accepted by owner, independent re-audit pending)** |
-| Next assignment | **5.1 — Prepare a drive** (do not start until independent technical re-audit & explicit owner approval) |
-| Expected output | Local remediation checkpoint `v0.4.1-midpoint-remediated` on `main` (preserving `v0.4-midpoint-audit` at `57a1c7f`), followed by independent technical re-audit prior to Stage `5`. |
-| Stop point | Hold at remediation checkpoint (`20/40`, `50.0%`). Do not configure remotes, push, or start Stage `5` without explicit approval. |
-| Evidence needed | Independent technical re-audit report and explicit owner approval before Stage `5` (`Q01–Q19`, `U-01`–`U-04`, `8.2` AT/contrast audit, and `GHSA-67mh-4wv8-2f99` remain tracked). |
+| Last accepted work | **4.4 — Manage resume links** & **Stage 4 — Identity and records** (`COMPLETED`, 20 Dec 2026) · **Midpoint remediation closure** (`ACCEPTED`, 21 Dec 2026; independently verified `READY FOR LOCAL GIT CHECKPOINT`) |
+| Active work | **None — verified local midpoint checkpoint (`v0.4.2-midpoint-verified`; `20/40`, `50.0%`, `5/10` stages completed)** |
+| Next assignment | **5.1 — Prepare a drive** (do not start until explicit project owner approval) |
+| Expected output | Annotated local checkpoint `v0.4.2-midpoint-verified` on `main` (preserving `v0.4-midpoint-audit` at `57a1c7f` and `v0.4.1-midpoint-remediated` at `735d9a9`), verified via clean `git archive HEAD` snapshot. |
+| Stop point | Hold at `v0.4.2-midpoint-verified` (`20/40`, `50.0%`). Do not configure remotes, push, claim production readiness, or start Stage `5` without explicit approval. |
+| Evidence needed | Explicit owner authorization to begin Task `5.1` on isolated synthetic data. Production blockers remain tracked: `RA-06` (`8.3`/`9.2`), `Q01–Q19`, `U-01`–`U-04`, `8.2` AT/contrast audit, and dev-only `GHSA-67mh-4wv8-2f99`. |
 
 ### Progress history
 
@@ -814,6 +824,7 @@ The detailed task rows below are authoritative for project progress. Update the 
 | 20 Dec 2026 | `4.4` | `READY FOR REVIEW` (Final Checks) | Completed 4-point final review polish without altering immutable `placemd_dev` history: separated `App Version` (`App v1`) from profile resume version numbers, added `Backfilled Record` / `Backfill date` & `Current link recorded:`, switched unsaved preview copy to `previewAdvisory` (`not saved yet`), updated future fresh seeds in `seed-local-review-demo.ts` to use `clock_timestamp()` & S01 `v1` URL, tightened clear-after-registration/clear-with-app-snapshot assertions, and added cross-endpoint draft/submit concurrency test (`resumes-http.integration.test.ts`). Verified: `build`/`typecheck`/`lint`/`verify:artifacts` pass, `43/43` unit/RTL, `18/18` HTTP security (`4/4` files), `0` console errors across 4 refreshed screenshots (`desktop`/`tablet`). Held at `READY FOR REVIEW` (`19/40`, `47.5%`); Stage `5` not started. |
 | 20 Dec 2026 | `4.4` / Stage 4 | `COMPLETED` | Accepted by Ranjeet on 20 Dec 2026; Stage `4` closed (`4/4`, overall `20/40`, `50.0%`, `5/10` stages completed). Paused at midpoint checkpoint for private GitHub checkpoint & independent technical audit before Stage `5`. |
 | 21 Dec 2026 | Midpoint Audit Batches 1–3 | `ACCEPTED` *(re-audit pending)* | All `15/15` confirmed audit findings (`PM-01`–`PM-15`, incl. empirically confirmed `PM-07`) implemented and owner-accepted across Batches 1–3 ([docs/MIDPOINT_AUDIT_REMEDIATION.md](docs/MIDPOINT_AUDIT_REMEDIATION.md)); migrations `0011`–`0013` applied (`placemd_dev` forward-upgraded cleanly); `56/56` unit/RTL, `11/11` PG 18 integration, `24/24` HTTP security/concurrency, and clean-checkout verification passed. Prepared for local checkpoint tag `v0.4.1-midpoint-remediated`; roadmap remains `20/40` (`50.0%`), Stage `5` unstarted, `Q01–Q19` pending, independent re-audit pending. |
+| 21 Dec 2026 | Midpoint Re-Audit & Final Verification | `ACCEPTED` / `READY FOR LOCAL GIT CHECKPOINT` | Independent GPT-6.3 re-audit (`91/91`), Astra verification (`100/100`), closure recheck (`105/105`, holding on `RA-02` race), and final `RA-02` verification ([RA02_FINAL_VERIFICATION.md](../PlaceMD_Closure_Recheck/RA02_FINAL_VERIFICATION.md): Edge `159.0.4402.72`, **`70/70`** clean-snapshot unit/RTL, historical `11/11` PG 18 + `29/29` HTTP preserved) lifted checkpoint hold. `RA-01`–`RA-03` **VERIFIED RESOLVED**, `RA-04` **VERIFIED RESOLVED** within tested scope, `RA-05` setup verified (packaged in `v0.4.2-midpoint-verified`), `RA-06` deferred to Tasks `8.3`/`9.2`. Local synthetic Stage `5` ready (unstarted); **production NOT READY**; `20/40` (`50.0%`), `5/10` stages completed, `Q01–Q19` pending. |
 
 Append a short entry whenever progress changes. When resuming, reconcile any disagreement between this file and the workspace with the project owner. Never invent a completion date, test result, commit, participant observation or approval.
 

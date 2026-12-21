@@ -154,7 +154,16 @@ function evaluateWritebackStaleness(params: {
       typeof delta.source_contact_revision === 'number'
         ? delta.source_contact_revision
         : null;
-    if (expectedContactRev !== null && currentContactRevision !== expectedContactRev) {
+    // RA-02: Missing legacy contact baseline cannot be assumed unchanged;
+    // route safely through audited stale recovery rather than allowing a blind overwrite.
+    if (expectedContactRev === null) {
+      return {
+        isWritebackStale: true,
+        staleReason:
+          'This approved contact correction predates contact revision tracking and lacks a verified contact baseline. Use stale recovery to review the latest contact details and reissue or close before updating.',
+      };
+    }
+    if (currentContactRevision !== expectedContactRev) {
       return {
         isWritebackStale: true,
         staleReason: `Contact details changed through Season Registration or another update (contact rev ${expectedContactRev} → ${currentContactRevision}) after approval.`,
@@ -234,12 +243,32 @@ export class RecordsService {
   private async assertActiveAdminInTx(
     tx: TxDb,
     actor: RequestAuthContext,
+    auditCtx: {
+      entityType: string;
+      entityId?: string | null;
+      seasonId?: string | null;
+      targetStudentUserId?: string | null;
+      requestId?: string;
+    },
   ): Promise<void> {
     if (actor.activeRoleContext !== 'ADMIN') {
-      throw new AccessError(
-        HttpStatus.FORBIDDEN,
-        'INSUFFICIENT_ROLE',
-        'Academic correction review requires an active Administrator context.',
+      throw new DenialWithAuditError(
+        new AccessError(
+          HttpStatus.FORBIDDEN,
+          'INSUFFICIENT_ROLE',
+          'Academic correction review requires an active Administrator context.',
+        ),
+        {
+          seasonId: auditCtx.seasonId ?? null,
+          actorUserId: actor.userId,
+          actingRoleContext: actor.activeRoleContext,
+          targetStudentUserId: auditCtx.targetStudentUserId ?? null,
+          entityType: auditCtx.entityType,
+          entityId: auditCtx.entityId ?? 'ALL_SEASONS',
+          action: 'ADMIN_ROLE_REQUIRED_DENIED',
+          reason: 'Academic correction operation denied without active Administrator context.',
+          requestId: auditCtx.requestId,
+        },
       );
     }
 
@@ -258,10 +287,23 @@ export class RecordsService {
       .limit(1);
 
     if (!grant) {
-      throw new AccessError(
-        HttpStatus.FORBIDDEN,
-        'ROLE_GRANT_REVOKED',
-        'Active Administrator authorization is required.',
+      throw new DenialWithAuditError(
+        new AccessError(
+          HttpStatus.FORBIDDEN,
+          'ROLE_GRANT_REVOKED',
+          'Active Administrator authorization is required.',
+        ),
+        {
+          seasonId: auditCtx.seasonId ?? null,
+          actorUserId: actor.userId,
+          actingRoleContext: actor.activeRoleContext,
+          targetStudentUserId: auditCtx.targetStudentUserId ?? null,
+          entityType: auditCtx.entityType,
+          entityId: auditCtx.entityId ?? 'ALL_SEASONS',
+          action: 'ROLE_GRANT_REVOKED_DENIED',
+          reason: 'Active Administrator grant was missing or revoked before protected operation.',
+          requestId: auditCtx.requestId,
+        },
       );
     }
   }
@@ -861,9 +903,15 @@ export class RecordsService {
     filters: { seasonId?: string; status?: string },
   ): Promise<ReviewerCorrectionItem[]> {
     const { db } = this.requireDb();
-    await db.transaction(async (tx) => {
-      await this.assertActiveAdminInTx(tx, actor);
-    });
+    await runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveAdminInTx(tx, actor, {
+          entityType: filters.seasonId ? 'placement_season' : 'academic_correction_queue',
+          entityId: filters.seasonId ?? null,
+          seasonId: filters.seasonId ?? null,
+        });
+      }),
+    );
 
     const conditions = [];
     if (filters.seasonId) {
@@ -984,6 +1032,13 @@ export class RecordsService {
         isScoreCorrectionField(row.fieldName as CorrectionFieldName) &&
         row.currentValueSnapshot !== null &&
         liveState.scale !== row.currentValueScaleSnapshot;
+      const missingScaleBaseline =
+        isScoreCorrectionField(row.fieldName as CorrectionFieldName) &&
+        row.currentValueSnapshot !== null &&
+        row.currentValueScaleSnapshot === null;
+      const missingContactBaseline =
+        isContactCorrectionField(row.fieldName as CorrectionFieldName) &&
+        row.sourceContactRevision === null;
       const contactDrifted =
         isContactCorrectionField(row.fieldName as CorrectionFieldName) &&
         row.sourceContactRevision !== null &&
@@ -1031,9 +1086,19 @@ export class RecordsService {
           isOpen &&
           (currentRegisterRevision > row.sourceRegisterRevision ||
             scaleDrifted ||
-            contactDrifted),
+            missingScaleBaseline ||
+            contactDrifted ||
+            missingContactBaseline),
         isWritebackStale: wbStale.isWritebackStale,
-        staleReason: wbStale.staleReason,
+        staleReason:
+          wbStale.staleReason ??
+          (isOpen && missingContactBaseline
+            ? 'This legacy contact correction lacks a recorded contact revision baseline. No contact revision change is confirmed; compare the current live contact value before deciding.'
+            : isOpen &&
+                missingScaleBaseline &&
+                currentRegisterRevision === row.sourceRegisterRevision
+              ? 'This legacy score correction lacks a recorded original score scale. No record revision change is confirmed; compare the original, live, and requested values before deciding.'
+              : null),
         impactedDrives: impacted,
       });
     }
@@ -1073,7 +1138,11 @@ export class RecordsService {
 
     return runWithDenialAudit(db, () =>
       db.transaction(async (tx) => {
-        await this.assertActiveAdminInTx(tx, actor);
+        await this.assertActiveAdminInTx(tx, actor, {
+          entityType: 'academic_correction_request',
+          entityId: correctionId,
+          requestId,
+        });
 
         const lockedRes = await tx.execute<{ id: string }>(
           sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
@@ -1174,24 +1243,94 @@ export class RecordsService {
         profile,
         semRows: semRowsForStale,
       });
+      const fieldName = corr.fieldName as CorrectionFieldName;
       const scaleChanged =
-        isScoreCorrectionField(corr.fieldName as CorrectionFieldName) &&
+        isScoreCorrectionField(fieldName) &&
         corr.currentValueSnapshot !== null &&
         liveAtDecision.scale !== corr.currentValueScaleSnapshot;
+      const missingScaleBaseline =
+        isScoreCorrectionField(fieldName) &&
+        corr.currentValueSnapshot !== null &&
+        corr.currentValueScaleSnapshot === null;
+      const missingContactBaseline =
+        isContactCorrectionField(fieldName) && corr.sourceContactRevision === null;
       const contactChangedSinceSubmit =
-        isContactCorrectionField(corr.fieldName as CorrectionFieldName) &&
+        isContactCorrectionField(fieldName) &&
         corr.sourceContactRevision !== null &&
         currentContactRevision !== corr.sourceContactRevision;
       const isStale =
         currentRegisterRevision > corr.sourceRegisterRevision ||
         scaleChanged ||
-        contactChangedSinceSubmit;
-      if (dto.decision === 'APPROVE' && isStale && !dto.acknowledgeStaleSource) {
-        throw new AccessError(
-          HttpStatus.CONFLICT,
-          'STALE_SOURCE_REVISION',
-          'The official record or score scale changed since this request was submitted. Review the latest value and confirm before approving.',
-        );
+        missingScaleBaseline ||
+        contactChangedSinceSubmit ||
+        missingContactBaseline;
+
+      // RA-02: Bind every approval to the exact live revisions & scale displayed to the reviewer.
+      // A generic acknowledgeStaleSource checkbox can NEVER authorize unseen concurrent drift.
+      if (dto.decision === 'APPROVE') {
+        if (dto.expectedRegisterRevision === undefined) {
+          throw new AccessError(
+            HttpStatus.BAD_REQUEST,
+            'VALIDATION_ERROR',
+            'Reload the queue before approving so the displayed academic register revision is verified.',
+          );
+        }
+        if (dto.expectedRegisterRevision !== currentRegisterRevision) {
+          throw new AccessError(
+            HttpStatus.CONFLICT,
+            'STALE_SOURCE_REVISION',
+            `The official academic register moved from revision ${dto.expectedRegisterRevision} to revision ${currentRegisterRevision} while this review was open. Reload the queue and review the fresh academic record before approving.`,
+          );
+        }
+        if (isContactCorrectionField(fieldName)) {
+          if (dto.expectedContactRevision === undefined) {
+            throw new AccessError(
+              HttpStatus.BAD_REQUEST,
+              'VALIDATION_ERROR',
+              'Reload the queue before approving so the displayed contact revision is verified.',
+            );
+          }
+          if (dto.expectedContactRevision !== currentContactRevision) {
+            throw new AccessError(
+              HttpStatus.CONFLICT,
+              'STALE_SOURCE_REVISION',
+              `Contact details changed from contact revision ${dto.expectedContactRevision} to revision ${currentContactRevision} while this review was open. Reload the queue and inspect the latest contact details before approving.`,
+            );
+          }
+        }
+        if (isScoreCorrectionField(fieldName)) {
+          if (dto.expectedLiveScoreScale === undefined) {
+            throw new AccessError(
+              HttpStatus.BAD_REQUEST,
+              'VALIDATION_ERROR',
+              'Reload the queue before approving so the displayed live score scale is verified.',
+            );
+          }
+          if (dto.expectedLiveScoreScale !== liveAtDecision.scale) {
+            throw new AccessError(
+              HttpStatus.CONFLICT,
+              'STALE_SOURCE_REVISION',
+              'The live recorded score scale changed while this review was open. Reload the queue and compare the fresh scale before approving.',
+            );
+          }
+        }
+        if (isStale && !dto.acknowledgeStaleSource) {
+          const hasConfirmedRecordDrift =
+            currentRegisterRevision > corr.sourceRegisterRevision ||
+            contactChangedSinceSubmit ||
+            (scaleChanged && !missingScaleBaseline);
+          throw new AccessError(
+            HttpStatus.CONFLICT,
+            'STALE_SOURCE_REVISION',
+            missingContactBaseline && !hasConfirmedRecordDrift
+              ? 'This legacy contact correction lacks a recorded contact revision baseline. No contact change is confirmed; review the current live contact value and confirm before approving.'
+              : missingScaleBaseline && !hasConfirmedRecordDrift
+                ? 'This legacy score correction lacks a recorded original score scale. No record revision change is confirmed; review the original, live, and requested values and confirm before approving.'
+                : contactChangedSinceSubmit
+                  ? 'Contact details changed since this request was submitted. Review the latest contact value and confirm before approving.'
+                  : 'The official academic register or score scale changed since this request was submitted. Review the latest value and confirm before approving.',
+          );
+        }
       }
 
       const clockRes = await tx.execute<{ effective_at: Date }>(
@@ -1274,6 +1413,17 @@ export class RecordsService {
           stale_source_acknowledged: Boolean(isStale && dto.acknowledgeStaleSource),
           source_register_revision: corr.sourceRegisterRevision,
           register_revision_at_decision: currentRegisterRevision,
+          expected_register_revision_seen: dto.expectedRegisterRevision ?? null,
+          source_contact_revision: corr.sourceContactRevision,
+          contact_revision_at_decision: isContactCorrectionField(fieldName)
+            ? currentContactRevision
+            : null,
+          expected_contact_revision_seen: dto.expectedContactRevision ?? null,
+          expected_live_score_scale_seen: isScoreCorrectionField(fieldName)
+            ? (dto.expectedLiveScoreScale ?? null)
+            : null,
+          missing_contact_baseline: missingContactBaseline,
+          missing_scale_baseline: missingScaleBaseline,
           impacted_role_codes: impacted.map((d) => d.roleCode),
         },
         requestId,
@@ -1305,7 +1455,11 @@ export class RecordsService {
 
     return runWithDenialAudit(db, () =>
       db.transaction(async (tx) => {
-        await this.assertActiveAdminInTx(tx, actor);
+        await this.assertActiveAdminInTx(tx, actor, {
+          entityType: 'academic_correction_request',
+          entityId: correctionId,
+          requestId,
+        });
 
         await tx.execute(
           sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
@@ -1497,7 +1651,14 @@ export class RecordsService {
           typeof delta.source_contact_revision === 'number'
             ? delta.source_contact_revision
             : null;
-        if (expectedContactRev !== null && currentContactRev !== expectedContactRev) {
+        if (expectedContactRev === null) {
+          throw new AccessError(
+            HttpStatus.CONFLICT,
+            'REGISTER_STATE_CHANGED',
+            'This approved contact correction predates contact revision tracking and lacks a verified contact baseline. Use stale recovery to review the latest contact details and reissue or close before updating.',
+          );
+        }
+        if (currentContactRev !== expectedContactRev) {
           throw new AccessError(
             HttpStatus.CONFLICT,
             'REGISTER_STATE_CHANGED',
@@ -1733,7 +1894,11 @@ export class RecordsService {
 
     return runWithDenialAudit(db, () =>
       db.transaction(async (tx) => {
-        await this.assertActiveAdminInTx(tx, actor);
+        await this.assertActiveAdminInTx(tx, actor, {
+          entityType: 'academic_correction_request',
+          entityId: correctionId,
+          requestId,
+        });
 
         // Consistent lock order: academic_correction_requests -> writeback_records -> season_memberships -> student_profiles -> academic_semester_records
       await tx.execute(
@@ -2068,6 +2233,13 @@ export class RecordsService {
       isScoreCorrectionField(corr.fieldName as CorrectionFieldName) &&
       corr.currentValueSnapshot !== null &&
       liveState.scale !== corr.currentValueScaleSnapshot;
+    const missingScaleBaseline =
+      isScoreCorrectionField(corr.fieldName as CorrectionFieldName) &&
+      corr.currentValueSnapshot !== null &&
+      corr.currentValueScaleSnapshot === null;
+    const missingContactBaseline =
+      isContactCorrectionField(corr.fieldName as CorrectionFieldName) &&
+      corr.sourceContactRevision === null;
     const contactDrifted =
       isContactCorrectionField(corr.fieldName as CorrectionFieldName) &&
       corr.sourceContactRevision !== null &&
@@ -2103,9 +2275,19 @@ export class RecordsService {
         isOpen &&
         (currentRegisterRevision > corr.sourceRegisterRevision ||
           scaleDrifted ||
-          contactDrifted),
+          missingScaleBaseline ||
+          contactDrifted ||
+          missingContactBaseline),
       isWritebackStale: wbStale.isWritebackStale,
-      staleReason: wbStale.staleReason,
+      staleReason:
+        wbStale.staleReason ??
+        (isOpen && missingContactBaseline
+          ? 'This legacy contact correction lacks a recorded contact revision baseline. No contact revision change is confirmed; compare the current live contact value before deciding.'
+          : isOpen &&
+              missingScaleBaseline &&
+              currentRegisterRevision === corr.sourceRegisterRevision
+            ? 'This legacy score correction lacks a recorded original score scale. No record revision change is confirmed; compare the original, live, and requested values before deciding.'
+            : null),
       impactedDrives: impacted,
     };
   }
