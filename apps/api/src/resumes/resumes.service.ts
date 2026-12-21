@@ -30,6 +30,11 @@ import {
 } from '@placemd/db';
 import type { RequestAuthContext } from '../auth/decorators.js';
 import { AccessError } from '../auth/errors.js';
+import {
+  DenialWithAuditError,
+  runWithDenialAudit,
+  writeDenialAuditSafely,
+} from '../auth/denial-audit.js';
 import { DB_CLIENT_TOKEN } from '../tokens.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -112,24 +117,27 @@ export class ResumesService {
           isNull(userRoleAssignments.revokedAt),
         ),
       )
+      .for('share')
       .limit(1);
 
     if (!grant) {
-      await tx.insert(auditEvents).values({
-        seasonId,
-        actorUserId: actor.userId,
-        actingRoleContext: actor.activeRoleContext,
-        targetStudentUserId: actor.userId,
-        entityType: 'placement_season',
-        entityId: seasonId,
-        action: 'CROSS_SEASON_ACCESS_DENIED',
-        reason: 'Student lacks active season role grant for resume management.',
-        requestId,
-      });
-      throw new AccessError(
-        HttpStatus.FORBIDDEN,
-        'CROSS_SEASON_ACCESS_FORBIDDEN',
-        'You do not have access to this placement season.',
+      throw new DenialWithAuditError(
+        new AccessError(
+          HttpStatus.FORBIDDEN,
+          'CROSS_SEASON_ACCESS_FORBIDDEN',
+          'You do not have access to this placement season.',
+        ),
+        {
+          seasonId,
+          actorUserId: actor.userId,
+          actingRoleContext: actor.activeRoleContext,
+          targetStudentUserId: actor.userId,
+          entityType: 'placement_season',
+          entityId: seasonId,
+          action: 'CROSS_SEASON_ACCESS_DENIED',
+          reason: 'Student lacks active season role grant for resume management.',
+          requestId,
+        },
       );
     }
   }
@@ -144,7 +152,7 @@ export class ResumesService {
     if (restricted.length === 0) return;
 
     const { db } = this.requireDb();
-    await db.insert(auditEvents).values({
+    await writeDenialAuditSafely(db, {
       seasonId,
       actorUserId: actor.userId,
       actingRoleContext: actor.activeRoleContext,
@@ -306,24 +314,26 @@ export class ResumesService {
     assertValidUuid(seasonId, 'INVALID_SEASON_ID', 'Invalid placement season identifier.');
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
 
-      const [season] = await tx
-        .select()
-        .from(placementSeasons)
-        .where(eq(placementSeasons.id, seasonId))
-        .limit(1);
-      if (!season) {
-        throw new AccessError(
-          HttpStatus.NOT_FOUND,
-          'SEASON_NOT_FOUND',
-          'Placement season was not found.',
-        );
-      }
+        const [season] = await tx
+          .select()
+          .from(placementSeasons)
+          .where(eq(placementSeasons.id, seasonId))
+          .limit(1);
+        if (!season) {
+          throw new AccessError(
+            HttpStatus.NOT_FOUND,
+            'SEASON_NOT_FOUND',
+            'Placement season was not found.',
+          );
+        }
 
-      return this.buildViewInTx(tx, actor.userId, season);
-    });
+        return this.buildViewInTx(tx, actor.userId, season);
+      }),
+    );
   }
 
   async updateResumeLink(
@@ -346,8 +356,9 @@ export class ResumesService {
     const dto = parsed.data;
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
 
       const [season] = await tx
         .select()
@@ -527,10 +538,11 @@ export class ResumesService {
         requestId,
       });
 
-      return {
-        view: await this.buildViewInTx(tx, actor.userId, season),
-        idempotentReplay: false,
-      };
-    });
+        return {
+          view: await this.buildViewInTx(tx, actor.userId, season),
+          idempotentReplay: false,
+        };
+      }),
+    );
   }
 }

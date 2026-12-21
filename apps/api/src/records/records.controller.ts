@@ -2,7 +2,6 @@ import {
   Body,
   Controller,
   Get,
-  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -23,15 +22,15 @@ import {
 } from '../auth/decorators.js';
 import { RecordsService } from './records.service.js';
 
+/**
+ * Private cache-control headers (`private, no-store, max-age=0`, `Vary: ..., Cookie`)
+ * are enforced centrally via `registerPrivateCachePolicy` (`PM-02`).
+ */
 @Controller('records')
 export class RecordsController {
   constructor(private readonly recordsService: RecordsService) {}
 
   @RequirePermission('records.read_own')
-  @Header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
-  @Header('Pragma', 'no-cache')
-  @Header('Expires', '0')
-  @Header('Vary', 'Cookie')
   @Get('seasons/:seasonId/me')
   getStudentRecords(
     @CurrentAuth() auth: RequestAuthContext,
@@ -46,10 +45,6 @@ export class RecordsController {
   }
 
   @RequirePermission('records.correction_submit')
-  @Header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
-  @Header('Pragma', 'no-cache')
-  @Header('Expires', '0')
-  @Header('Vary', 'Cookie')
   @Post('seasons/:seasonId/corrections')
   @HttpCode(HttpStatus.OK)
   submitCorrection(
@@ -67,10 +62,6 @@ export class RecordsController {
   }
 
   @RequirePermission('records.review_queue')
-  @Header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
-  @Header('Pragma', 'no-cache')
-  @Header('Expires', '0')
-  @Header('Vary', 'Cookie')
   @Get('review/corrections')
   listReviewQueue(
     @CurrentAuth() auth: RequestAuthContext,
@@ -81,10 +72,6 @@ export class RecordsController {
   }
 
   @RequirePermission('records.correction_decide')
-  @Header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
-  @Header('Pragma', 'no-cache')
-  @Header('Expires', '0')
-  @Header('Vary', 'Cookie')
   @Post('review/corrections/:id/decision')
   @HttpCode(HttpStatus.OK)
   decideCorrection(
@@ -102,10 +89,6 @@ export class RecordsController {
   }
 
   @RequirePermission('records.writeback_ack')
-  @Header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
-  @Header('Pragma', 'no-cache')
-  @Header('Expires', '0')
-  @Header('Vary', 'Cookie')
   @Post('review/corrections/:id/acknowledge')
   @HttpCode(HttpStatus.OK)
   acknowledgeWriteback(
@@ -115,6 +98,23 @@ export class RecordsController {
     @Req() req: FastifyRequest,
   ): Promise<{ item: ReviewerCorrectionItem; idempotentReplay: boolean }> {
     return this.recordsService.acknowledgeWriteback(
+      auth,
+      id,
+      body,
+      typeof req.id === 'string' ? req.id : undefined,
+    );
+  }
+
+  @RequirePermission('records.correction_decide')
+  @Post('review/corrections/:id/resolve-stale')
+  @HttpCode(HttpStatus.OK)
+  resolveStaleCorrection(
+    @CurrentAuth() auth: RequestAuthContext,
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: FastifyRequest,
+  ): Promise<{ closedItem: ReviewerCorrectionItem; replacementItem: ReviewerCorrectionItem | null }> {
+    return this.recordsService.resolveStaleCorrection(
       auth,
       id,
       body,

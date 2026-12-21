@@ -3,6 +3,7 @@ import {
   AppModeSchema,
   assertSafeAppMode,
   assertSafeDevAuth,
+  isLoopbackHost,
   NodeEnvSchema,
 } from '@placemd/contracts';
 import { z } from 'zod';
@@ -62,7 +63,12 @@ const EPHEMERAL_DEV_CSRF_SECRET = crypto.randomBytes(32).toString('hex');
 export function loadApiEnv(raw: NodeJS.ProcessEnv = process.env): ApiEnv {
   const parsed = ApiEnvSchema.parse(raw);
   assertSafeAppMode(parsed.NODE_ENV, parsed.APP_MODE);
-  assertSafeDevAuth(parsed.NODE_ENV, parsed.APP_MODE, parsed.ENABLE_DEV_AUTH);
+  assertSafeDevAuth(
+    parsed.NODE_ENV,
+    parsed.APP_MODE,
+    parsed.ENABLE_DEV_AUTH,
+    parsed.API_HOST,
+  );
 
   const isNonDemo = parsed.NODE_ENV === 'production' || parsed.APP_MODE !== 'demo';
   const cookieSecure = parsed.COOKIE_SECURE ?? isNonDemo;
@@ -83,6 +89,17 @@ export function loadApiEnv(raw: NodeJS.ProcessEnv = process.env): ApiEnv {
     for (const part of parsed.ALLOWED_ORIGINS.split(',')) {
       const trimmed = part.trim();
       if (trimmed) allowedOrigins.add(new URL(trimmed).origin);
+    }
+  }
+
+  if (parsed.ENABLE_DEV_AUTH) {
+    for (const origin of allowedOrigins) {
+      const host = new URL(origin).hostname;
+      if (!isLoopbackHost(host)) {
+        throw new Error(
+          `SECURITY_VIOLATION: ENABLE_DEV_AUTH=true only permits loopback browser origins; got "${origin}".`,
+        );
+      }
     }
   }
 

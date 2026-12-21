@@ -8,7 +8,9 @@ import {
   academicCorrectionRequests,
   academicSemesterRecords,
   and,
+  assertLiveTestDatabaseIdentity,
   auditEvents,
+  buildSecurityTestDbSpecs,
   createDatabaseClient,
   eq,
   externalIdentities,
@@ -24,6 +26,7 @@ import {
 } from '@placemd/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AccessGuard } from '../../dist/auth/access.guard.js';
+import { registerPrivateCachePolicy } from '../../dist/auth/cache-policy.js';
 import { AuthController } from '../../dist/auth/auth.controller.js';
 import { AuthorizationService } from '../../dist/auth/authorization.service.js';
 import { ApiExceptionFilter } from '../../dist/auth/errors.js';
@@ -31,6 +34,10 @@ import { SessionService } from '../../dist/auth/session.service.js';
 import { loadApiEnv } from '../../dist/env.js';
 import { RecordsController } from '../../dist/records/records.controller.js';
 import { RecordsService } from '../../dist/records/records.service.js';
+import { RegistrationsController } from '../../dist/registrations/registrations.controller.js';
+import { RegistrationsService } from '../../dist/registrations/registrations.service.js';
+import { ResumesController } from '../../dist/resumes/resumes.controller.js';
+import { ResumesService } from '../../dist/resumes/resumes.service.js';
 import { API_ENV_TOKEN, DB_CLIENT_TOKEN } from '../../dist/tokens.js';
 
 function getCookie(headers: Record<string, string | string[] | undefined>): string {
@@ -77,6 +84,7 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
   }
 
   beforeAll(async () => {
+    await assertLiveTestDatabaseIdentity(buildSecurityTestDbSpecs(process.env));
     appDb = createDatabaseClient(appUrl, { max: 6 });
     migDb = createDatabaseClient(migratorUrl, { max: 2 });
 
@@ -91,7 +99,7 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
 
     class RecTestModule {}
     Module({
-      controllers: [AuthController, RecordsController],
+      controllers: [AuthController, RecordsController, RegistrationsController, ResumesController],
       providers: [
         { provide: API_ENV_TOKEN, useValue: env },
         { provide: DB_CLIENT_TOKEN, useValue: appDb },
@@ -99,6 +107,8 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
         AuthorizationService,
         AccessGuard,
         RecordsService,
+        RegistrationsService,
+        ResumesService,
         { provide: APP_GUARD, useClass: AccessGuard },
         { provide: APP_FILTER, useClass: ApiExceptionFilter },
       ],
@@ -111,6 +121,7 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
     );
     app.setGlobalPrefix('api');
     await app.register(fastifyCookie);
+    registerPrivateCachePolicy(app.getHttpAdapter().getInstance());
     await app.init();
     await app.getHttpAdapter().getInstance().ready();
 
@@ -979,5 +990,646 @@ describe('Task 4.3 Academic Record Corrections HTTP security & integrity suite',
     });
     expect(mismatchPayloadAck.statusCode).toBe(409);
     expect(mismatchPayloadAck.json()).toMatchObject({ code: 'WRITEBACK_PAYLOAD_MISMATCH' });
+  });
+
+  it('recovers stale approved corrections via audited close/reissue & enforces self-supersede ban (PM-08)', async () => {
+    const [admRow] = await migDb.db.select().from(users).where(eq(users.canonicalCode, 'USR-ADM01'));
+    await migDb.db.insert(users).values({
+      canonicalCode: 'USR-T43-PM08',
+      fullName: 'PM08 Recovery Student',
+      institutionalEmail: 'pm08@demo.invalid',
+      isSyntheticDemo: true,
+      status: 'ACTIVE',
+    }).onConflictDoNothing({ target: users.canonicalCode });
+    const [u] = await migDb.db.select().from(users).where(eq(users.canonicalCode, 'USR-T43-PM08'));
+    await migDb.db.insert(externalIdentities).values({
+      userId: u!.id,
+      idpIssuer: 'https://demo-idp.invalid',
+      idpSubject: 'sso-pm08',
+      hostedDomain: 'demo.invalid',
+      emailVerified: true,
+      boundByUserId: admRow!.id,
+    }).onConflictDoNothing();
+    await migDb.db.insert(userRoleAssignments).values({
+      userId: u!.id,
+      seasonId,
+      role: 'STUDENT',
+      canCreateDrives: false,
+      assignedByUserId: admRow!.id,
+    }).onConflictDoNothing();
+    await migDb.db.insert(seasonMemberships).values({
+      seasonId,
+      userId: u!.id,
+      rollNumber: '26PM08001',
+      programmeType: 'B_TECH',
+      programmeBranch: 'ECE',
+      registrationStatus: 'VERIFIED_ACTIVE',
+      registeredAt: new Date('2026-10-01T10:00:00.000Z'),
+      registrationConfirmedAt: new Date('2026-10-01T10:00:00.000Z'),
+      registrationReceiptCode: 'REG-PM08-001',
+      registrationReceiptSnapshot: {
+        snapshotVersion: 1,
+        rollNumber: '26PM08001',
+        fullName: 'PM08 Recovery Student',
+        programmeType: 'B_TECH',
+        programmeBranch: 'ECE',
+        latestCgpa: '8.00',
+        latestSemesterNumber: 6,
+        hasActiveBacklog: false,
+        registerRevisionAtSubmit: 1,
+        bonafideStatusAtSubmit: 'VERIFIED',
+        registrationStatusAtSubmit: 'VERIFIED_ACTIVE',
+        personalEmail: 'pm08-orig@demo.invalid',
+        contactNumber: '+919800000008',
+        permanentAddressProvided: true,
+        submittedResumeUrl: 'https://drive.google.com/file/d/DEMO_PM08/view',
+        reviewAcknowledged: true,
+        reviewAcknowledgedAt: '2026-10-01T10:00:00.000Z',
+      },
+    }).onConflictDoNothing();
+    const [m] = await migDb.db.select().from(seasonMemberships).where(and(eq(seasonMemberships.seasonId, seasonId), eq(seasonMemberships.userId, u!.id)));
+    await migDb.db.insert(studentProfiles).values({
+      seasonMembershipId: m!.id,
+      tenthScore: '85.00',
+      tenthScoreScale: 'PERCENTAGE',
+      twelfthScore: '88.00',
+      twelfthScoreScale: 'PERCENTAGE',
+      hasActiveBacklog: false,
+      bonafideStatus: 'VERIFIED',
+      bonafideVerifiedByUserId: admRow!.id,
+      bonafideVerifiedAt: new Date('2026-10-01T09:00:00.000Z'),
+      registerRevision: 1,
+      contactRevision: 0,
+    }).onConflictDoNothing({ target: studentProfiles.seasonMembershipId });
+
+    const stu = await loginAs('USR-T43-PM08', 'STUDENT');
+    const adm = await loginAs('USR-ADM01', 'ADMIN');
+
+    // 1. Submit and approve two distinct corrections at register rev 1
+    const c1Sub = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_pm08_tenth_000001',
+        fieldName: 'tenth_score',
+        scoreScale: 'PERCENTAGE',
+        proposedValue: '91.50',
+        reason: 'Official CBSE correction for Class 10th.',
+        evidenceRef: 'CBSE-10-PM08',
+      },
+    });
+    const c2Sub = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_pm08_twelfth_0001',
+        fieldName: 'twelfth_score',
+        scoreScale: 'PERCENTAGE',
+        proposedValue: '92.00',
+        reason: 'Official CBSE correction for Class 12th.',
+        evidenceRef: 'CBSE-12-PM08',
+      },
+    });
+    expect(c1Sub.statusCode).toBe(200);
+    expect(c2Sub.statusCode).toBe(200);
+    const c1Id = c1Sub.json<{ item: { id: string } }>().item.id;
+    const c2Id = c2Sub.json<{ item: { id: string } }>().item.id;
+
+    const c1App = (await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${c1Id}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Verified Class 10th official certificate.' },
+    })).json<{ version: number; writebackIdempotencyKey: string }>();
+    const c2App = (await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${c2Id}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Verified Class 12th official certificate.' },
+    })).json<{ version: number; writebackIdempotencyKey: string }>();
+
+    // 2. Confirm first correction -> moves register rev 1 -> 2
+    const c1Ack = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${c1Id}/acknowledge`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: c1App.version,
+        writebackIdempotencyKey: c1App.writebackIdempotencyKey,
+        ackId: 'REG-PM08-ACK-01',
+        acknowledgedRegisterRev: 2,
+      },
+    });
+    expect(c1Ack.statusCode).toBe(200);
+
+    // 3. Second ack MUST fail safely as REGISTER_STATE_CHANGED
+    const c2AckStale = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${c2Id}/acknowledge`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: c2App.version,
+        writebackIdempotencyKey: c2App.writebackIdempotencyKey,
+        ackId: 'REG-PM08-ACK-02',
+        acknowledgedRegisterRev: 3,
+      },
+    });
+    expect(c2AckStale.statusCode).toBe(409);
+    expect(c2AckStale.json()).toMatchObject({ code: 'REGISTER_STATE_CHANGED' });
+
+    // Confirm queue surfaces isWritebackStale=true on c2!
+    const q = (await app.inject({
+      method: 'GET',
+      url: `/api/records/review/corrections?seasonId=${seasonId}`,
+      headers: { cookie: adm.cookie },
+    })).json<Array<{ id: string; isWritebackStale: boolean }>>();
+    expect(q.find((x) => x.id === c2Id)?.isWritebackStale).toBe(true);
+
+    // 4. Supported recovery: REISSUE_PENDING_APPROVAL (no direct DB edit!)
+    const reissueRes = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${c2Id}/resolve-stale`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: c2App.version,
+        action: 'REISSUE_PENDING_APPROVAL',
+        resolutionReason: 'Class 10th confirmation advanced register to rev 2; reissuing for fresh review.',
+        confirmReviewedFreshValues: true,
+      },
+    });
+    expect(reissueRes.statusCode).toBe(200);
+    const reissued = reissueRes.json<{
+      closedItem: { status: string; reviewReason: string; writebackStatus: string };
+      replacementItem: { id: string; status: string; sourceRegisterRevision: number; version: number };
+    }>();
+    expect(reissued.closedItem.status).toBe('SUPERSEDED_STALE');
+    expect(reissued.closedItem.writebackStatus).toBe('CONFLICT_REJECTED');
+    expect(reissued.closedItem.reviewReason).toContain('Class 12th');
+    expect(reissued.replacementItem.status).toBe('SUBMITTED');
+    expect(reissued.replacementItem.sourceRegisterRevision).toBe(2);
+
+    // Old superseded ack rejected & DB trigger blocks tampering with SUPERSEDED_STALE row
+    const oldAckRetry = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${c2Id}/acknowledge`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: c2App.version,
+        writebackIdempotencyKey: c2App.writebackIdempotencyKey,
+        ackId: 'REG-PM08-ACK-OLD',
+        acknowledgedRegisterRev: 3,
+      },
+    });
+    expect(oldAckRetry.statusCode).toBe(409);
+    await expect(
+      migDb.pool.query(`UPDATE app.academic_correction_requests SET superseded_reason = 'Tamper' WHERE id = $1`, [c2Id]),
+    ).rejects.toMatchObject({ code: '55000' });
+
+    // 5. Independent re-review + confirm replacement at rev 3 (no direct DB edit!)
+    const repApp = (await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${reissued.replacementItem.id}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: { decision: 'APPROVE', expectedVersion: reissued.replacementItem.version, reviewReason: 'Re-verified against rev 2 official record.' },
+    })).json<{ version: number; writebackIdempotencyKey: string }>();
+    const repAck = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${reissued.replacementItem.id}/acknowledge`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: repApp.version,
+        writebackIdempotencyKey: repApp.writebackIdempotencyKey,
+        ackId: 'REG-PM08-ACK-03',
+        acknowledgedRegisterRev: 3,
+      },
+    });
+    expect(repAck.statusCode).toBe(200);
+
+    // 6. External drift + CLOSE_STALE releases active-field index so student can submit fresh request
+    const b1Sub = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_pm08_backlog_0001',
+        fieldName: 'has_active_backlog',
+        semesterNumber: null,
+        scoreScale: null,
+        proposedValue: 'true',
+        reason: 'External register update needed after grade update.',
+        evidenceRef: null,
+      },
+    });
+    const b1Id = b1Sub.json<{ item: { id: string } }>().item.id;
+    const b1App = (await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${b1Id}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Approved pending external sync.' },
+    })).json<{ version: number }>();
+    // Simulate external drift rev 3 -> 4
+    await migDb.db.update(studentProfiles).set({ registerRevision: 4 }).where(eq(studentProfiles.seasonMembershipId, m!.id));
+    const closeRes = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${b1Id}/resolve-stale`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: b1App.version,
+        action: 'CLOSE_STALE',
+        resolutionReason: 'Closed after external register moved to rev 4.',
+        confirmReviewedFreshValues: true,
+      },
+    });
+    expect(closeRes.statusCode).toBe(200);
+    // Replacement submission succeeds (lock released!)
+    const b2Sub = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_pm08_backlog_0002',
+        fieldName: 'has_active_backlog',
+        semesterNumber: null,
+        scoreScale: null,
+        proposedValue: 'true',
+        reason: 'Fresh replacement after external register rev 4.',
+        evidenceRef: null,
+      },
+    });
+    expect(b2Sub.statusCode).toBe(200);
+
+    // 7. DB trigger rejects self-supersede (42501)
+    await expect(
+      migDb.pool.query(
+        `UPDATE app.academic_correction_requests SET superseded_by_user_id = $1, superseded_reason = 'Self', superseded_at = clock_timestamp() WHERE id = $2`,
+        [u!.id, b2Sub.json<{ item: { id: string } }>().item.id],
+      ),
+    ).rejects.toMatchObject({ code: '42501' });
+
+    // 8. Registration receipt snapshot untouched
+    const [snapMem] = await migDb.db.select().from(seasonMemberships).where(eq(seasonMemberships.id, m!.id));
+    expect((snapMem?.registrationReceiptSnapshot as { personalEmail: string }).personalEmail).toBe('pm08-orig@demo.invalid');
+  });
+
+  it('tracks independent recorded/live/requested scales and detects cross-scale changes & legacy null scales (PM-09)', async () => {
+    const [admRow] = await migDb.db.select().from(users).where(eq(users.canonicalCode, 'USR-ADM01'));
+    await migDb.db.insert(users).values({
+      canonicalCode: 'USR-T43-PM09',
+      fullName: 'PM09 Scale Student',
+      institutionalEmail: 'pm09@demo.invalid',
+      isSyntheticDemo: true,
+      status: 'ACTIVE',
+    }).onConflictDoNothing({ target: users.canonicalCode });
+    const [u] = await migDb.db.select().from(users).where(eq(users.canonicalCode, 'USR-T43-PM09'));
+    await migDb.db.insert(externalIdentities).values({
+      userId: u!.id,
+      idpIssuer: 'https://demo-idp.invalid',
+      idpSubject: 'sso-pm09',
+      hostedDomain: 'demo.invalid',
+      emailVerified: true,
+      boundByUserId: admRow!.id,
+    }).onConflictDoNothing();
+    await migDb.db.insert(userRoleAssignments).values({
+      userId: u!.id,
+      seasonId,
+      role: 'STUDENT',
+      canCreateDrives: false,
+      assignedByUserId: admRow!.id,
+    }).onConflictDoNothing();
+    await migDb.db.insert(seasonMemberships).values({
+      seasonId,
+      userId: u!.id,
+      rollNumber: '26PM09001',
+      programmeType: 'M_TECH',
+      programmeBranch: 'ECE',
+      registrationStatus: 'VERIFIED_ACTIVE',
+      registeredAt: new Date('2026-10-01T10:00:00.000Z'),
+      registrationConfirmedAt: new Date('2026-10-01T10:00:00.000Z'),
+      registrationReceiptCode: 'REG-PM09-001',
+      registrationReceiptSnapshot: {
+        snapshotVersion: 1,
+        rollNumber: '26PM09001',
+        fullName: 'PM09 Scale Student',
+        programmeType: 'M_TECH',
+        programmeBranch: 'ECE',
+        latestCgpa: '8.20',
+        latestSemesterNumber: 2,
+        hasActiveBacklog: false,
+        registerRevisionAtSubmit: 1,
+        bonafideStatusAtSubmit: 'VERIFIED',
+        registrationStatusAtSubmit: 'VERIFIED_ACTIVE',
+        personalEmail: 'pm09-orig@demo.invalid',
+        contactNumber: '+919800000009',
+        permanentAddressProvided: true,
+        submittedResumeUrl: 'https://drive.google.com/file/d/DEMO_PM09/view',
+        reviewAcknowledged: true,
+        reviewAcknowledgedAt: '2026-10-01T10:00:00.000Z',
+      },
+    }).onConflictDoNothing();
+    const [m] = await migDb.db.select().from(seasonMemberships).where(and(eq(seasonMemberships.seasonId, seasonId), eq(seasonMemberships.userId, u!.id)));
+    await migDb.db.insert(studentProfiles).values({
+      seasonMembershipId: m!.id,
+      tenthScore: '85.00',
+      tenthScoreScale: 'PERCENTAGE',
+      ugCgpa: '3.50',
+      ugScoreScale: 'CGPA_4',
+      registerRevision: 1,
+    }).onConflictDoNothing({ target: studentProfiles.seasonMembershipId });
+
+    const stu = await loginAs('USR-T43-PM09', 'STUDENT');
+    const adm = await loginAs('USR-ADM01', 'ADMIN');
+
+    // Same value & same scale rejected
+    const unchanged = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_pm09_same_000001',
+        fieldName: 'tenth_score',
+        semesterNumber: null,
+        scoreScale: 'PERCENTAGE',
+        proposedValue: '85.00',
+        reason: 'Attempting identical percentage value and scale.',
+        evidenceRef: null,
+      },
+    });
+    expect(unchanged.statusCode).toBe(400);
+    expect(unchanged.json()).toMatchObject({ code: 'NO_CHANGE_REQUESTED' });
+
+    // 85.00% -> 8.50/10 accepted with independent scales
+    const c10 = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_pm09_tenth_000001',
+        fieldName: 'tenth_score',
+        semesterNumber: null,
+        scoreScale: 'CGPA_10',
+        proposedValue: '8.50',
+        reason: 'Updating reported Class 10th scale to 10-point CGPA.',
+        evidenceRef: null,
+      },
+    });
+    expect(c10.statusCode).toBe(200);
+    expect(c10.json<{ item: { currentValueScaleSnapshot: string; scoreScale: string } }>().item).toMatchObject({
+      currentValueScaleSnapshot: 'PERCENTAGE',
+      scoreScale: 'CGPA_10',
+    });
+
+    // 3.50/4 -> 3.50/10 accepted (equal magnitude, different scale!)
+    const cUg = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_pm09_ug_00000001',
+        fieldName: 'ug_cgpa',
+        semesterNumber: null,
+        scoreScale: 'CGPA_10',
+        proposedValue: '3.50',
+        reason: 'Prior UG transcript scale correction from 4 to 10.',
+        evidenceRef: null,
+      },
+    });
+    expect(cUg.statusCode).toBe(200);
+    const ugId = cUg.json<{ item: { id: string } }>().item.id;
+
+    // Live scale change after request submission flags isStaleSource=true even without register rev bump
+    await migDb.db.update(studentProfiles).set({ ugScoreScale: 'CGPA_10' }).where(eq(studentProfiles.seasonMembershipId, m!.id));
+    const queue = (await app.inject({
+      method: 'GET',
+      url: `/api/records/review/corrections?seasonId=${seasonId}`,
+      headers: { cookie: adm.cookie },
+    })).json<Array<{ id: string; currentValueScaleSnapshot: string | null; currentLiveScoreScale: string | null; scoreScale: string | null; isStaleSource: boolean }>>();
+    const qUg = queue.find((r) => r.id === ugId);
+    expect(qUg).toMatchObject({
+      currentValueScaleSnapshot: 'CGPA_4',
+      currentLiveScoreScale: 'CGPA_10',
+      scoreScale: 'CGPA_10',
+      isStaleSource: true,
+    });
+
+    // Legacy row with NULL current_value_scale_snapshot MUST remain null (never inferred from scoreScale)
+    const legacyHash = 'a'.repeat(64);
+    const legacyInsert = await migDb.pool.query<{ id: string }>(
+      `INSERT INTO app.academic_correction_requests (
+         season_id, season_membership_id, requested_by_user_id, field_name,
+         semester_number, score_scale, source_register_revision, current_value_snapshot,
+         current_value_scale_snapshot, proposed_value, reason, idempotency_key,
+         payload_sha256, status
+       ) VALUES ($1, $2, $3, 'twelfth_score', NULL, 'CGPA_10', 1, '90.00', NULL, '9.00',
+         'Legacy pre-0011 request without recorded historical scale.', 'corr_pm09_legacy_null_01',
+         $4, 'SUBMITTED')
+       RETURNING id`,
+      [seasonId, m!.id, u!.id, legacyHash],
+    );
+    const legacyId = legacyInsert.rows[0]!.id;
+
+    const admAfterLegacy = (await app.inject({
+      method: 'GET',
+      url: `/api/records/review/corrections?seasonId=${seasonId}`,
+      headers: { cookie: adm.cookie },
+    })).json<Array<{ id: string; currentValueScaleSnapshot: string | null; scoreScale: string | null }>>();
+    const legacyAdm = admAfterLegacy.find((r) => r.id === legacyId);
+    expect(legacyAdm).toMatchObject({
+      currentValueScaleSnapshot: null,
+      scoreScale: 'CGPA_10',
+    });
+
+    const stuAfterLegacy = (await app.inject({
+      method: 'GET',
+      url: `/api/records/seasons/${seasonId}/me`,
+      headers: { cookie: stu.cookie },
+    })).json<{ corrections: Array<{ id: string; currentValueScaleSnapshot: string | null; scoreScale: string | null }> }>();
+    const legacyStu = stuAfterLegacy.corrections.find((r) => r.id === legacyId);
+    expect(legacyStu).toMatchObject({
+      currentValueScaleSnapshot: null,
+      scoreScale: 'CGPA_10',
+    });
+  });
+
+  it('prevents stale overwrites in both directions between Season Registration and contact corrections without false resume conflicts (PM-10)', async () => {
+    const [admRow] = await migDb.db.select().from(users).where(eq(users.canonicalCode, 'USR-ADM01'));
+    await migDb.db.insert(users).values({
+      canonicalCode: 'USR-T43-PM10',
+      fullName: 'PM10 Contact Student',
+      institutionalEmail: 'pm10@demo.invalid',
+      isSyntheticDemo: true,
+      status: 'ACTIVE',
+    }).onConflictDoNothing({ target: users.canonicalCode });
+    const [u] = await migDb.db.select().from(users).where(eq(users.canonicalCode, 'USR-T43-PM10'));
+    await migDb.db.insert(externalIdentities).values({
+      userId: u!.id,
+      idpIssuer: 'https://demo-idp.invalid',
+      idpSubject: 'sso-pm10',
+      hostedDomain: 'demo.invalid',
+      emailVerified: true,
+      boundByUserId: admRow!.id,
+    }).onConflictDoNothing();
+    await migDb.db.insert(userRoleAssignments).values({
+      userId: u!.id,
+      seasonId,
+      role: 'STUDENT',
+      canCreateDrives: false,
+      assignedByUserId: admRow!.id,
+    }).onConflictDoNothing();
+    await migDb.db.insert(seasonMemberships).values({
+      seasonId,
+      userId: u!.id,
+      rollNumber: '26PM10001',
+      programmeType: 'B_TECH',
+      programmeBranch: 'ECE',
+      registrationStatus: 'DRAFT',
+    }).onConflictDoNothing();
+    const [m] = await migDb.db.select().from(seasonMemberships).where(and(eq(seasonMemberships.seasonId, seasonId), eq(seasonMemberships.userId, u!.id)));
+    await migDb.db.insert(studentProfiles).values({
+      seasonMembershipId: m!.id,
+      personalEmail: 'old@demo.invalid',
+      contactNumber: '+919811111111',
+      bonafideStatus: 'VERIFIED',
+      bonafideVerifiedByUserId: admRow!.id,
+      bonafideVerifiedAt: new Date('2026-10-01T09:00:00.000Z'),
+      registerRevision: 1,
+      contactRevision: 0,
+    }).onConflictDoNothing({ target: studentProfiles.seasonMembershipId });
+
+    const stu = await loginAs('USR-T43-PM10', 'STUDENT');
+    const adm = await loginAs('USR-ADM01', 'ADMIN');
+
+    // Direction 1: Confirmed contact correction blocks stale open Registration draft
+    const staleDraftVersion = m!.version;
+    const phSub = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_pm10_phone_000001',
+        fieldName: 'contact_number',
+        semesterNumber: null,
+        scoreScale: null,
+        proposedValue: '+919822222222',
+        reason: 'Updated primary phone via official correction.',
+        evidenceRef: null,
+      },
+    });
+    const phId = phSub.json<{ item: { id: string } }>().item.id;
+    const phApp = (await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${phId}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Phone update verified by office.' },
+    })).json<{ version: number; writebackIdempotencyKey: string }>();
+
+    // Resume-only update must NOT trigger a false-positive contact conflict!
+    const resumeOnly = await app.inject({
+      method: 'PUT',
+      url: `/api/resumes/seasons/${seasonId}/me`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: staleDraftVersion,
+        idempotencyKey: 'res_pm10_no_conflict_01',
+        resumeUrl: 'https://drive.google.com/file/d/DEMO_PM10_RES/view',
+        displayLabel: 'Resume Only',
+      },
+    });
+    expect(resumeOnly.statusCode).toBe(200);
+
+    // Confirming phone correction STILL succeeds cleanly after resume-only update!
+    const phAck = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${phId}/acknowledge`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: phApp.version,
+        writebackIdempotencyKey: phApp.writebackIdempotencyKey,
+        ackId: 'REG-PM10-ACK-01',
+        acknowledgedRegisterRev: 2,
+      },
+    });
+    expect(phAck.statusCode).toBe(200);
+
+    // Stale Registration draft using pre-confirmation version MUST fail 409 VERSION_CONFLICT!
+    const staleDraft = await app.inject({
+      method: 'PUT',
+      url: `/api/registrations/seasons/${seasonId}/draft`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: resumeOnly.json<{ view: { profile: { membershipVersion: number } } }>().view.profile.membershipVersion,
+        personalEmail: 'old@demo.invalid',
+        contactNumber: '9811111111',
+        permanentAddress: 'Synthetic Address',
+        currentResumeUrl: 'https://drive.google.com/file/d/DEMO_PM10_RES/view',
+      },
+    });
+    expect(staleDraft.statusCode).toBe(409);
+    expect(staleDraft.json()).toMatchObject({ code: 'VERSION_CONFLICT' });
+
+    // Direction 2: Registration contact draft blocks stale pending email correction ack!
+    const freshVerRes = await app.inject({
+      method: 'GET',
+      url: `/api/registrations/seasons/${seasonId}`,
+      headers: { cookie: stu.cookie },
+    });
+    const freshVer = freshVerRes.json<{ workflow: { version: number } }>().workflow.version;
+    const emSub = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${seasonId}/corrections`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        idempotencyKey: 'corr_pm10_email_000001',
+        fieldName: 'personal_email',
+        semesterNumber: null,
+        scoreScale: null,
+        proposedValue: 'corr-new@demo.invalid',
+        reason: 'Backup email update request for official register.',
+        evidenceRef: null,
+      },
+    });
+    const emId = emSub.json<{ item: { id: string } }>().item.id;
+    const emApp = (await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${emId}/decision`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: { decision: 'APPROVE', expectedVersion: 1, reviewReason: 'Approved backup email update.' },
+    })).json<{ version: number; writebackIdempotencyKey: string }>();
+
+    // Student legitimately changes personal_email via Season Registration draft -> advances contactRevision!
+    const newerDraft = await app.inject({
+      method: 'PUT',
+      url: `/api/registrations/seasons/${seasonId}/draft`,
+      headers: { cookie: stu.cookie, [CSRF_HEADER_NAME]: stu.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: freshVer,
+        personalEmail: 'reg-newer@demo.invalid',
+        contactNumber: '9822222222',
+        permanentAddress: 'Synthetic Address',
+        currentResumeUrl: 'https://drive.google.com/file/d/DEMO_PM10_RES/view',
+      },
+    });
+    expect(newerDraft.statusCode).toBe(200);
+
+    // Pending email correction acknowledgement MUST reject with 409 REGISTER_STATE_CHANGED!
+    const emAckStale = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${emId}/acknowledge`,
+      headers: { cookie: adm.cookie, [CSRF_HEADER_NAME]: adm.csrf, origin: WEB_ORIGIN },
+      payload: {
+        expectedVersion: emApp.version,
+        writebackIdempotencyKey: emApp.writebackIdempotencyKey,
+        ackId: 'REG-PM10-ACK-02',
+        acknowledgedRegisterRev: 3,
+      },
+    });
+    expect(emAckStale.statusCode).toBe(409);
+    expect(emAckStale.json()).toMatchObject({ code: 'REGISTER_STATE_CHANGED' });
+
+    // Newer registration email and confirmed phone both remain intact!
+    const [finalProf] = await migDb.db.select().from(studentProfiles).where(eq(studentProfiles.seasonMembershipId, m!.id));
+    expect(finalProf?.personalEmail).toBe('reg-newer@demo.invalid');
+    expect(finalProf?.contactNumber).toBe('+919822222222');
   });
 });

@@ -13,7 +13,9 @@ import {
 } from '@placemd/contracts';
 import {
   and,
+  assertLiveTestDatabaseIdentity,
   auditEvents,
+  buildSecurityTestDbSpecs,
   createDatabaseClient,
   driveAssignments,
   driveRoles,
@@ -33,6 +35,7 @@ import {
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AccessController } from '../../dist/auth/access.controller.js';
 import { AccessGuard } from '../../dist/auth/access.guard.js';
+import { registerPrivateCachePolicy } from '../../dist/auth/cache-policy.js';
 import { AuthController } from '../../dist/auth/auth.controller.js';
 import { AuthorizationService } from '../../dist/auth/authorization.service.js';
 import { ApiExceptionFilter } from '../../dist/auth/errors.js';
@@ -97,6 +100,7 @@ describe('Task 4.1 HTTP-level & live PostgreSQL 18 security verification', () =>
   const WEB_ORIGIN = 'http://127.0.0.1:5173';
 
   beforeAll(async () => {
+    await assertLiveTestDatabaseIdentity(buildSecurityTestDbSpecs(process.env));
     appDb = createDatabaseClient(appUrl, { max: 4 });
     migDb = createDatabaseClient(migratorUrl, { max: 2 });
 
@@ -135,6 +139,7 @@ describe('Task 4.1 HTTP-level & live PostgreSQL 18 security verification', () =>
     );
     app.setGlobalPrefix('api');
     await app.register(fastifyCookie);
+    registerPrivateCachePolicy(app.getHttpAdapter().getInstance());
     await app.init();
     await app.getHttpAdapter().getInstance().ready();
     authz = app.get(AuthorizationService);
@@ -169,6 +174,7 @@ describe('Task 4.1 HTTP-level & live PostgreSQL 18 security verification', () =>
     );
     disabledDevApp.setGlobalPrefix('api');
     await disabledDevApp.register(fastifyCookie);
+    registerPrivateCachePolicy(disabledDevApp.getHttpAdapter().getInstance());
     await disabledDevApp.init();
     await disabledDevApp.getHttpAdapter().getInstance().ready();
 
@@ -476,6 +482,7 @@ describe('Task 4.1 HTTP-level & live PostgreSQL 18 security verification', () =>
     );
     secureApp.setGlobalPrefix('api');
     await secureApp.register(fastifyCookie);
+    registerPrivateCachePolicy(secureApp.getHttpAdapter().getInstance());
     await secureApp.init();
     await secureApp.getHttpAdapter().getInstance().ready();
     try {
@@ -886,5 +893,295 @@ describe('Task 4.1 HTTP-level & live PostgreSQL 18 security verification', () =>
     await expect(
       appDb.db.delete(auditEvents).where(sql`true`),
     ).rejects.toThrow();
+  });
+
+  it('applies private, no-store & merged Vary: Cookie across authenticated success and error API responses (PM-02)', async () => {
+    const adm = await (async () => {
+      const r = await app.inject({
+        method: 'POST',
+        url: '/api/auth/dev/login',
+        headers: { origin: WEB_ORIGIN },
+        payload: { canonicalCode: 'USR-ADM01', activeRoleContext: 'ADMIN' },
+      });
+      expect(r.statusCode).toBe(200);
+      expect(r.headers['cache-control']).toBe('private, no-store, max-age=0');
+      expect(r.headers['pragma']).toBe('no-cache');
+      expect(r.headers['expires']).toBe('0');
+      expect(String(r.headers['vary'] ?? '').toLowerCase()).toContain('cookie');
+      return {
+        cookie: `${SESSION_COOKIE_NAME_DEV}=${getSetCookieValue(r.headers, SESSION_COOKIE_NAME_DEV).value}`,
+        csrf: String(r.json<Record<string, unknown>>().csrfToken),
+      };
+    })();
+
+    const checks = [
+      { method: 'GET' as const, url: '/api/auth/session', headers: { cookie: adm.cookie }, expectedStatus: 200 },
+      { method: 'GET' as const, url: '/api/admin/audit-events?limit=5', headers: { cookie: adm.cookie }, expectedStatus: 200 },
+      { method: 'GET' as const, url: `/api/access/drives/${driveAsterId}`, headers: { cookie: adm.cookie }, expectedStatus: 200 },
+      { method: 'GET' as const, url: `/api/access/seasons/${season26Id}/students/${s01Id}/record`, headers: { cookie: adm.cookie }, expectedStatus: 200 },
+      // Error responses MUST also carry private, no-store + Vary: Cookie
+      { method: 'GET' as const, url: '/api/auth/session', headers: {}, expectedStatus: 401 },
+      { method: 'GET' as const, url: '/api/admin/audit-events', headers: {}, expectedStatus: 401 },
+    ];
+
+    for (const c of checks) {
+      const res = await app.inject({ method: c.method, url: c.url, headers: c.headers });
+      expect(res.statusCode).toBe(c.expectedStatus);
+      expect(res.headers['cache-control']).toBe('private, no-store, max-age=0');
+      expect(res.headers['pragma']).toBe('no-cache');
+      expect(res.headers['expires']).toBe('0');
+      expect(String(res.headers['vary'] ?? '').toLowerCase()).toContain('cookie');
+    }
+
+    // Public health & OIDC status endpoints remain exempt from private no-store override
+    const health = await app.inject({ method: 'GET', url: '/api/health/live' });
+    expect(health.statusCode).toBe(200);
+    expect(health.headers['cache-control']).toBeUndefined();
+    const oidc = await app.inject({ method: 'GET', url: '/api/auth/oidc/status' });
+    expect(oidc.statusCode).toBe(200);
+    expect(oidc.headers['cache-control']).toBeUndefined();
+  });
+
+  it('persists exactly one sanitized denial audit event per request ID after tx rollback & handles unknown FK refs safely (PM-03)', async () => {
+    const admLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/dev/login',
+      headers: { origin: WEB_ORIGIN },
+      payload: { canonicalCode: 'USR-ADM01', activeRoleContext: 'ADMIN' },
+    });
+    const admCookie = `${SESSION_COOKIE_NAME_DEV}=${getSetCookieValue(admLogin.headers, SESSION_COOKIE_NAME_DEV).value}`;
+    const admCsrf = String(admLogin.json<Record<string, unknown>>().csrfToken);
+
+    const [admGrant] = await migDb.db
+      .select()
+      .from(userRoleAssignments)
+      .where(and(eq(userRoleAssignments.userId, adm01Id), eq(userRoleAssignments.role, 'ADMIN')));
+
+    // 1. Rolled-back self-revocation denial MUST leave exactly 1 SELF_ACTION_DENIED row & grant untouched
+    const selfRevRes = await app.inject({
+      method: 'POST',
+      url: `/api/admin/role-assignments/${admGrant!.id}/revoke`,
+      headers: { cookie: admCookie, [CSRF_HEADER_NAME]: admCsrf, origin: WEB_ORIGIN },
+      payload: { reason: 'PM-03 self-revocation persistence check.' },
+    });
+    expect(selfRevRes.statusCode).toBe(403);
+    const selfRevReqId = String(selfRevRes.json<{ requestId: string }>().requestId);
+    const selfRevRows = await migDb.db
+      .select()
+      .from(auditEvents)
+      .where(eq(auditEvents.requestId, selfRevReqId));
+    expect(selfRevRows).toHaveLength(1);
+    expect(selfRevRows[0]).toMatchObject({
+      action: 'SELF_ACTION_DENIED',
+      actorUserId: adm01Id,
+      targetStudentUserId: adm01Id,
+    });
+    const [grantAfter] = await migDb.db
+      .select()
+      .from(userRoleAssignments)
+      .where(eq(userRoleAssignments.id, admGrant!.id));
+    expect(grantAfter?.revokedAt).toBeNull();
+
+    // 2. Rolled-back role escalation during sign-in MUST leave exactly 1 ROLE_ESCALATION_DENIED row
+    const escRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/dev/login',
+      headers: { origin: WEB_ORIGIN },
+      payload: { canonicalCode: 'USR-S01', activeRoleContext: 'ADMIN' },
+    });
+    expect(escRes.statusCode).toBe(403);
+    const escReqId = String(escRes.json<{ requestId: string }>().requestId);
+    const escRows = await migDb.db
+      .select()
+      .from(auditEvents)
+      .where(eq(auditEvents.requestId, escReqId));
+    expect(escRows).toHaveLength(1);
+    expect(escRows[0]).toMatchObject({
+      action: 'ROLE_ESCALATION_DENIED',
+      actorUserId: s01Id,
+    });
+
+    // 3. Coordinator accessing unknown/non-existent drive UUID returns identical 403 & persists exactly 1 denial row
+    const coordLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/dev/login',
+      headers: { origin: WEB_ORIGIN },
+      payload: { canonicalCode: 'USR-S11', activeRoleContext: 'COORDINATOR' },
+    });
+    expect(coordLogin.statusCode).toBe(200);
+    const coordCookie = `${SESSION_COOKIE_NAME_DEV}=${getSetCookieValue(coordLogin.headers, SESSION_COOKIE_NAME_DEV).value}`;
+    const bogusDriveId = '00000000-0000-4000-8000-000000009999';
+    const driveRes = await app.inject({
+      method: 'GET',
+      url: `/api/access/drives/${bogusDriveId}`,
+      headers: { cookie: coordCookie },
+    });
+    expect(driveRes.statusCode).toBe(403);
+    expect(driveRes.json()).toMatchObject({ code: 'UNASSIGNED_DRIVE_FORBIDDEN' });
+    const driveReqId = String(driveRes.json<{ requestId: string }>().requestId);
+    const driveRows = await migDb.db
+      .select()
+      .from(auditEvents)
+      .where(eq(auditEvents.requestId, driveReqId));
+    expect(driveRows).toHaveLength(1);
+    expect(driveRows[0]).toMatchObject({
+      action: 'UNASSIGNED_DRIVE_DENIED',
+      effectiveDriveId: null,
+    });
+
+    // 4. Unknown FK targets passed to writeDenialAuditSafely trigger 23503 retry with unresolved_refs=true
+    const { writeDenialAuditSafely } = await import('../../dist/auth/denial-audit.js');
+    const fkReqId = `req-pm03-fk-${Date.now()}`;
+    const persisted = await writeDenialAuditSafely(appDb.db, {
+      seasonId: '00000000-0000-4000-8000-000000009991',
+      actorUserId: s01Id,
+      actingRoleContext: 'STUDENT',
+      effectiveDriveId: bogusDriveId,
+      targetStudentUserId: '00000000-0000-4000-8000-000000009992',
+      entityType: 'drive',
+      entityId: bogusDriveId,
+      action: 'CROSS_DRIVE_ACCESS_DENIED',
+      reason: 'PM-03 live FK 23503 fallback test.',
+      requestId: fkReqId,
+    });
+    expect(persisted).toBe(true);
+    const fkRows = await migDb.db
+      .select()
+      .from(auditEvents)
+      .where(eq(auditEvents.requestId, fkReqId));
+    expect(fkRows).toHaveLength(1);
+    expect(fkRows[0]).toMatchObject({
+      seasonId: null,
+      effectiveDriveId: null,
+      targetStudentUserId: null,
+      metadataRedacted: { unresolved_refs: true },
+    });
+  });
+
+  it('serializes sensitive writes against role-grant revocation in both orderings without deadlocks (PM-07)', async () => {
+    const suffix = Date.now().toString(36);
+    const [testAdm] = await migDb.db
+      .insert(users)
+      .values({
+        canonicalCode: `USR-PM07-${suffix}`,
+        fullName: 'PM07 Test Admin',
+        institutionalEmail: `pm07-${suffix}@demo.invalid`,
+        isSyntheticDemo: true,
+        status: 'ACTIVE',
+      })
+      .returning();
+    const [grant] = await migDb.db
+      .insert(userRoleAssignments)
+      .values({
+        userId: testAdm!.id,
+        seasonId: null,
+        role: 'ADMIN',
+        canCreateDrives: false,
+        assignedByUserId: adm01Id,
+      })
+      .returning();
+
+    const pool1 = createDatabaseClient(appUrl, { max: 2 });
+    const pool2 = createDatabaseClient(appUrl, { max: 2 });
+    const observer = createDatabaseClient(migratorUrl, { max: 1 });
+    try {
+      const waitForBlocked = async (pid: number) => {
+        for (let i = 0; i < 80; i++) {
+          const r = await observer.pool.query(
+            `SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted`,
+            [pid],
+          );
+          if (r.rows.length > 0) return;
+          await new Promise((res) => setTimeout(res, 25));
+        }
+        throw new Error(`PID ${pid} never entered lock wait`);
+      };
+
+      // Ordering 1: Revocation acquires FOR UPDATE first -> sensitive FOR SHARE waits, then sees 0 rows post-commit
+      const cRev1 = await pool1.pool.connect();
+      const cOp1 = await pool2.pool.connect();
+      try {
+        const opPid = (await cOp1.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await cRev1.query('BEGIN');
+        await cRev1.query(
+          `SELECT id FROM app.user_role_assignments WHERE id = $1 FOR UPDATE`,
+          [grant!.id],
+        );
+
+        await cOp1.query('BEGIN');
+        const opPromise = cOp1.query(
+          `SELECT id FROM app.user_role_assignments
+           WHERE user_id = $1 AND season_id IS NULL AND role = 'ADMIN' AND revoked_at IS NULL
+           FOR SHARE LIMIT 1`,
+          [testAdm!.id],
+        );
+        await waitForBlocked(opPid);
+
+        await cRev1.query(
+          `UPDATE app.user_role_assignments SET revoked_at = clock_timestamp(), revoke_reason = 'PM07 order 1' WHERE id = $1`,
+          [grant!.id],
+        );
+        await cRev1.query('COMMIT');
+
+        const opRows = await opPromise;
+        await cOp1.query('ROLLBACK');
+        expect(opRows.rows).toHaveLength(0);
+      } finally {
+        cRev1.release();
+        cOp1.release();
+      }
+
+      // Ordering 2: Fresh grant; sensitive op acquires FOR SHARE first -> revocation FOR UPDATE waits cleanly until op commits
+      const [grant2] = await migDb.db
+        .insert(userRoleAssignments)
+        .values({
+          userId: testAdm!.id,
+          seasonId: null,
+          role: 'ADMIN',
+          canCreateDrives: false,
+          assignedByUserId: adm01Id,
+        })
+        .returning();
+      const cOp2 = await pool1.pool.connect();
+      const cRev2 = await pool2.pool.connect();
+      try {
+        const revPid = (await cRev2.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+        await cOp2.query('BEGIN');
+        const shareRes = await cOp2.query(
+          `SELECT id FROM app.user_role_assignments
+           WHERE user_id = $1 AND season_id IS NULL AND role = 'ADMIN' AND revoked_at IS NULL
+           FOR SHARE LIMIT 1`,
+          [testAdm!.id],
+        );
+        expect(shareRes.rows).toHaveLength(1);
+
+        await cRev2.query('BEGIN');
+        const revPromise = cRev2.query(
+          `SELECT id FROM app.user_role_assignments WHERE id = $1 FOR UPDATE`,
+          [grant2!.id],
+        );
+        await waitForBlocked(revPid);
+
+        // Authorized op completes cleanly before revocation commits
+        await cOp2.query('COMMIT');
+        await revPromise;
+        await cRev2.query(
+          `UPDATE app.user_role_assignments SET revoked_at = clock_timestamp(), revoke_reason = 'PM07 order 2' WHERE id = $1`,
+          [grant2!.id],
+        );
+        await cRev2.query('COMMIT');
+
+        const [after2] = await migDb.db
+          .select()
+          .from(userRoleAssignments)
+          .where(eq(userRoleAssignments.id, grant2!.id));
+        expect(after2?.revokedAt).not.toBeNull();
+      } finally {
+        cOp2.release();
+        cRev2.release();
+      }
+    } finally {
+      await Promise.all([pool1.pool.end(), pool2.pool.end(), observer.pool.end()]);
+    }
   });
 });

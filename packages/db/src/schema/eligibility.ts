@@ -61,6 +61,7 @@ export const eligibilityHandoffRuns = appSchema.table(
   },
   (t) => [
     unique('uq_eligibility_handoff_run_code').on(t.handoffRunCode),
+    unique('uq_handoff_runs_season_role_id').on(t.seasonId, t.driveRoleId, t.id),
     foreignKey({
       name: 'fk_handoff_runs_season_drive',
       columns: [t.seasonId, t.driveId],
@@ -130,10 +131,7 @@ export const rosterRevisions = appSchema.table(
       .references(() => placementSeasons.id, { onDelete: 'restrict' }),
     driveRoleId: uuid('drive_role_id').notNull(),
     revisionNo: integer('revision_no').notNull(),
-    sourceHandoffRunId: uuid('source_handoff_run_id').references(
-      () => eligibilityHandoffRuns.id,
-      { onDelete: 'restrict' },
-    ),
+    sourceHandoffRunId: uuid('source_handoff_run_id'),
     sourceRevision: text('source_revision').notNull(),
     sourcePreparedAt: tzTimestamp('source_prepared_at').notNull(),
     academicRegisterRevAtApproval: integer('academic_register_rev_at_approval'),
@@ -159,6 +157,15 @@ export const rosterRevisions = appSchema.table(
       name: 'fk_roster_revisions_season_role',
       columns: [t.seasonId, t.driveRoleId],
       foreignColumns: [driveRoles.seasonId, driveRoles.id],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'fk_roster_revisions_source_handoff_role',
+      columns: [t.seasonId, t.driveRoleId, t.sourceHandoffRunId],
+      foreignColumns: [
+        eligibilityHandoffRuns.seasonId,
+        eligibilityHandoffRuns.driveRoleId,
+        eligibilityHandoffRuns.id,
+      ],
     }).onDelete('restrict'),
     check('chk_roster_revisions_no_pos', sql`${t.revisionNo} >= 1`),
     check(

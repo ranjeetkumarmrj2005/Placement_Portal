@@ -19,6 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSignOut } from '../components/auth/use-sign-out.js';
 import { PortalShell } from '../components/layout/portal-shell.js';
 import { resolveStudentNavRoute, STUDENT_NAV } from '../components/layout/student-nav.js';
 import { Badge } from '../components/ui/badge.js';
@@ -333,6 +334,15 @@ export function StudentResumesPage() {
     Boolean(profile?.currentResumeUrl) &&
     profile?.currentResumeUrl === profile?.registrationSnapshotResumeUrl;
 
+  const { signOutState, startSignOut, retrySignOut } = useSignOut({
+    csrfToken: session?.csrfToken,
+    onSessionCleared: () => {
+      setSession(null);
+      setSeasons([]);
+      setView(null);
+    },
+  });
+
   return (
     <PortalShell
       role="student"
@@ -345,13 +355,9 @@ export function StudentResumesPage() {
         const dest = resolveStudentNavRoute(navId);
         if (dest) window.location.assign(dest);
       }}
-      onSignOut={
-        session
-          ? () => {
-              void portalApi.logout(session.csrfToken).finally(() => window.location.assign('/'));
-            }
-          : undefined
-      }
+      onSignOut={session ? () => void startSignOut() : undefined}
+      signOutState={signOutState}
+      onRetrySignOut={() => void retrySignOut()}
       pageTitle="Resume Links"
       pageSubtitle={
         view

@@ -17,6 +17,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSignOut } from '../components/auth/use-sign-out.js';
 import { PortalShell } from '../components/layout/portal-shell.js';
 import { resolveStudentNavRoute, STUDENT_NAV } from '../components/layout/student-nav.js';
 import { AlertBanner } from '../components/ui/feedback.js';
@@ -626,15 +627,16 @@ export function StudentRegistrationPage({
     }
   }
 
-  async function handleSignOut() {
-    if (!session) return;
-    try {
-      await portalApi.logout(session.csrfToken);
-    } finally {
-      if (onNavigateLogin) onNavigateLogin();
-      else window.location.assign('/');
-    }
-  }
+  const { signOutState, startSignOut, retrySignOut } = useSignOut({
+    csrfToken: session?.csrfToken,
+    onSessionCleared: () => {
+      setSession(null);
+      setSeasons([]);
+      setView(null);
+      setReceipt(null);
+    },
+    onSignedOutRedirect: onNavigateLogin,
+  });
 
   const goToLogin = () => {
     if (onNavigateLogin) onNavigateLogin();
@@ -673,7 +675,9 @@ export function StudentRegistrationPage({
         setActiveNav(id);
       }}
       onOpenInbox={() => setActiveNav('inbox')}
-      onSignOut={session ? () => void handleSignOut() : undefined}
+      onSignOut={session ? () => void startSignOut() : undefined}
+      signOutState={signOutState}
+      onRetrySignOut={() => void retrySignOut()}
       pageTitle="Season Registration"
       pageSubtitle={
         view

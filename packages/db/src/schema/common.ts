@@ -83,6 +83,7 @@ export const academicCorrectionStatusEnum = appSchema.enum(
     'APPROVED_PENDING_REGISTER_SYNC',
     'RECONCILED_WITH_REGISTER',
     'REJECTED',
+    'SUPERSEDED_STALE',
   ],
 );
 

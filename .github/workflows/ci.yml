@@ -45,6 +45,9 @@ jobs:
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build all workspaces in dependency order (contracts, db -> api, worker, web)
+        run: pnpm build
+
       - name: Lint
         run: pnpm lint
 
@@ -53,9 +56,6 @@ jobs:
 
       - name: Unit tests
         run: pnpm test
-
-      - name: Build all workspaces
-        run: pnpm build
 
       - name: Bootstrap least-privilege PostgreSQL 18 roles
         env:

@@ -1,6 +1,6 @@
 # NIT Delhi Placement Portal — Synthetic Rehearsal & Demo Test Cases
 
-> **Document status:** Task `0.4` deliverable (`READY FOR REVIEW` — Stage 0 Final Correction) · 18 December 2026  
+> **Document status:** Task `0.4` baseline fixture specification (authoritative task completion status tracked in [MASTER_DEVELOPMENT_PLAN.md](../MASTER_DEVELOPMENT_PLAN.md)) · 18 December 2026  
 > **Authoritative tracker:** [MASTER_DEVELOPMENT_PLAN.md](../MASTER_DEVELOPMENT_PLAN.md)  
 > **Workflow specification:** [docs/WORKFLOWS.md](WORKFLOWS.md)  
 > **Data policy:** **100% synthetic data only.** Every user ID, student ID, roll number, email (`@demo.invalid`), resume URL (`https://demo.invalid/...`), company, and compensation figure below is fictional.

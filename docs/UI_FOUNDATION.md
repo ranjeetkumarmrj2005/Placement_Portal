@@ -1,6 +1,6 @@
 # UI Foundation — Civic Clarity+ Shared Interface
 
-> **Status:** Task `3.4` (`READY FOR REVIEW`) · **Baseline:** Civic Clarity + Variation A Login (`Civic Crest Hero`)  
+> **Status:** Authoritative task completion status is tracked in [MASTER_DEVELOPMENT_PLAN.md](../MASTER_DEVELOPMENT_PLAN.md) · **Baseline:** Civic Clarity+ & Variation A Login (`Civic Crest Hero`)  
 > **Accessibility notice:** Automated DOM/ARIA checks, keyboard interactions, and viewport reflow checks are tracked here. **No formal WCAG compliance claim is made** pending real human usability sessions (`docs/USER_REVIEW.md` §5, `U-01`–`U-04`) and formal assistive-technology/contrast verification (`Task 8.2`).
 
 ## 1. Visual Identity & Institutional Assets
@@ -157,7 +157,7 @@ Every future UI task moved to `READY FOR REVIEW` must give the project owner a w
 
 1. **Organized screenshots:** Save final verification screenshots under `screenshots/stage-XX/task-X.Y/<viewport>/` and cite clickable relative paths.
 2. **Running local services:** Confirm PostgreSQL 18 (`placemd_dev` on `127.0.0.1:5433`), Mailpit (`127.0.0.1:1025` / `8025` when email flows apply), API (`127.0.0.1:3001`, `ENABLE_DEV_AUTH=true` in local `demo` mode only — never in `.env` defaults, staging, or production), and Web (`127.0.0.1:5173`) are running and `/api/health/ready` returns `200` through the Vite proxy.
-3. **Safe, repeatable dev fixtures:** Seed idempotent, strictly additive synthetic demo fixtures on `placemd_dev` (e.g. `packages/db/src/seed-local-review-demo.ts`, never resetting or deleting existing development records) covering all reviewable workflow states.
+3. **Safe, repeatable dev fixtures:** Seed idempotent, strictly additive synthetic demo fixtures on `placemd_dev` (`pnpm --filter @placemd/db db:seed` followed by `node packages/db/dist/seed-local-review-demo.js`, never resetting or deleting existing development records) covering all reviewable workflow states.
 4. **Working URLs & demo accounts:** Provide exact local URLs, DEV-only `/__dev/signin` synthetic accounts, and step-by-step navigation instructions for every reviewable page, tab, and dialog (plus quick links to existing UI previews under `/__dev/components`). Never add authentication bypasses or expose dev controls in production builds.
 
 ## 9. Verification Scope & Open Tracked Items

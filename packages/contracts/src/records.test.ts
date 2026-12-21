@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   canonicalizeCorrectionPayload,
+  formatAcademicFieldValue,
+  isUnchangedCorrectionValue,
+  ResolveStaleCorrectionSchema,
   SubmitCorrectionRequestSchema,
   validateCorrectionFieldValue,
   validateEvidenceReference,
@@ -154,5 +157,85 @@ describe('@placemd/contracts academic record correction validators', () => {
       evidenceRef: null,
     });
     expect(p1).toBe(p2);
+  });
+
+  it('compares and formats academic score values strictly using each value’s own scale (PM-09)', () => {
+    expect(formatAcademicFieldValue('tenth_score', '85.00', 'PERCENTAGE')).toBe('85.00%');
+    expect(formatAcademicFieldValue('tenth_score', '8.50', 'CGPA_10')).toBe('8.50 / 10');
+    expect(formatAcademicFieldValue('ug_cgpa', '3.50', 'CGPA_4')).toBe('3.50 / 4');
+    // Unknown historical scale MUST never be inferred from requested scale
+    expect(formatAcademicFieldValue('tenth_score', '85.00', null)).toBe('85.00 (scale unknown)');
+
+    // 85% -> 8.50/10 is a real change
+    expect(
+      isUnchangedCorrectionValue({
+        fieldName: 'tenth_score',
+        currentValue: '85.00',
+        currentScale: 'PERCENTAGE',
+        proposedValue: '8.50',
+        proposedScale: 'CGPA_10',
+      }),
+    ).toBe(false);
+
+    // 3.50/4 -> 3.50/10 and 3.50/10 -> 3.50/4 are real changes (equal magnitude, different scale!)
+    expect(
+      isUnchangedCorrectionValue({
+        fieldName: 'ug_cgpa',
+        currentValue: '3.50',
+        currentScale: 'CGPA_4',
+        proposedValue: '3.50',
+        proposedScale: 'CGPA_10',
+      }),
+    ).toBe(false);
+    expect(
+      isUnchangedCorrectionValue({
+        fieldName: 'ug_cgpa',
+        currentValue: '3.50',
+        currentScale: 'CGPA_10',
+        proposedValue: '3.50',
+        proposedScale: 'CGPA_4',
+      }),
+    ).toBe(false);
+
+    // Unknown historical scale -> never falsely treated as unchanged
+    expect(
+      isUnchangedCorrectionValue({
+        fieldName: 'tenth_score',
+        currentValue: '85.00',
+        currentScale: null,
+        proposedValue: '85.00',
+        proposedScale: 'PERCENTAGE',
+      }),
+    ).toBe(false);
+
+    // Same value AND same scale -> unchanged
+    expect(
+      isUnchangedCorrectionValue({
+        fieldName: 'tenth_score',
+        currentValue: '85.00',
+        currentScale: 'PERCENTAGE',
+        proposedValue: '85.00',
+        proposedScale: 'PERCENTAGE',
+      }),
+    ).toBe(true);
+  });
+
+  it('requires fresh-value confirmation and reason for stale correction recovery (PM-08)', () => {
+    expect(
+      ResolveStaleCorrectionSchema.safeParse({
+        expectedVersion: 2,
+        action: 'REISSUE_PENDING_APPROVAL',
+        resolutionReason: 'Superseded by another confirmed update.',
+        confirmReviewedFreshValues: false,
+      }).success,
+    ).toBe(false);
+    expect(
+      ResolveStaleCorrectionSchema.safeParse({
+        expectedVersion: 2,
+        action: 'CLOSE_STALE',
+        resolutionReason: 'Closed after external register moved to rev 3.',
+        confirmReviewedFreshValues: true,
+      }).success,
+    ).toBe(true);
   });
 });

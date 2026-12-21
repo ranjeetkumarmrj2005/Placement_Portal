@@ -1,8 +1,12 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import {
   AcknowledgeWritebackSchema,
   canonicalizeCorrectionPayload,
+  isContactCorrectionField,
+  isScoreCorrectionField,
+  isUnchangedCorrectionValue,
+  ResolveStaleCorrectionSchema,
   ReviewCorrectionDecisionSchema,
   SubmitCorrectionRequestSchema,
   validateCorrectionFieldValue,
@@ -37,6 +41,7 @@ import {
 } from '@placemd/db';
 import type { RequestAuthContext } from '../auth/decorators.js';
 import { AccessError } from '../auth/errors.js';
+import { DenialWithAuditError, runWithDenialAudit } from '../auth/denial-audit.js';
 import { DB_CLIENT_TOKEN } from '../tokens.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -61,41 +66,102 @@ function extractPgCode(err: unknown): string | undefined {
 
 type TxDb = Parameters<Parameters<DatabaseClient['db']['transaction']>[0]>[0];
 
-function readCurrentFieldValue(params: {
+type ScoreScale = 'PERCENTAGE' | 'CGPA_10' | 'CGPA_4';
+
+function readCurrentFieldValueAndScale(params: {
   fieldName: CorrectionFieldName;
   semesterNumber: number | null;
   userFullName: string;
   membershipBranch: string;
   profile: typeof studentProfiles.$inferSelect | undefined;
   semRows: Array<typeof academicSemesterRecords.$inferSelect>;
-}): string | null {
+}): { value: string | null; scale: ScoreScale | null } {
   const { fieldName, semesterNumber, userFullName, membershipBranch, profile, semRows } = params;
   switch (fieldName) {
     case 'full_name':
-      return userFullName || null;
+      return { value: userFullName || null, scale: null };
     case 'programme_branch':
-      return membershipBranch || null;
+      return { value: membershipBranch || null, scale: null };
     case 'semester_cgpa': {
       const match = semRows
         .filter((s) => s.semesterNumber === semesterNumber)
         .sort((a, b) => b.registerRevision - a.registerRevision)[0];
-      return match ? match.cgpaValue : null;
+      return { value: match ? match.cgpaValue : null, scale: match ? 'CGPA_10' : null };
     }
     case 'has_active_backlog':
-      return profile?.hasActiveBacklog === null || profile?.hasActiveBacklog === undefined
-        ? null
-        : String(profile.hasActiveBacklog);
+      return {
+        value:
+          profile?.hasActiveBacklog === null || profile?.hasActiveBacklog === undefined
+            ? null
+            : String(profile.hasActiveBacklog),
+        scale: null,
+      };
     case 'tenth_score':
-      return profile?.tenthScore ?? null;
+      return {
+        value: profile?.tenthScore ?? null,
+        scale: profile?.tenthScore !== null && profile?.tenthScore !== undefined ? (profile.tenthScoreScale ?? null) : null,
+      };
     case 'twelfth_score':
-      return profile?.twelfthScore ?? null;
+      return {
+        value: profile?.twelfthScore ?? null,
+        scale: profile?.twelfthScore !== null && profile?.twelfthScore !== undefined ? (profile.twelfthScoreScale ?? null) : null,
+      };
     case 'ug_cgpa':
-      return profile?.ugCgpa ?? null;
+      return {
+        value: profile?.ugCgpa ?? null,
+        scale: profile?.ugCgpa !== null && profile?.ugCgpa !== undefined ? (profile.ugScoreScale ?? null) : null,
+      };
     case 'personal_email':
-      return profile?.personalEmail ?? null;
+      return { value: profile?.personalEmail ?? null, scale: null };
     case 'contact_number':
-      return profile?.contactNumber ?? null;
+      return { value: profile?.contactNumber ?? null, scale: null };
   }
+}
+
+function evaluateWritebackStaleness(params: {
+  corr: typeof academicCorrectionRequests.$inferSelect;
+  wb: typeof writebackRecords.$inferSelect | undefined;
+  programmeType: 'B_TECH' | 'M_TECH';
+  currentRegisterRevision: number;
+  currentContactRevision: number;
+  semRows: Array<typeof academicSemesterRecords.$inferSelect>;
+}): { isWritebackStale: boolean; staleReason: string | null } {
+  const { corr, wb, programmeType, currentRegisterRevision, currentContactRevision, semRows } = params;
+  if (corr.status !== 'APPROVED_PENDING_REGISTER_SYNC' || !wb) {
+    return { isWritebackStale: false, staleReason: null };
+  }
+  if (wb.expectedRegisterRev === null || currentRegisterRevision !== wb.expectedRegisterRev) {
+    return {
+      isWritebackStale: true,
+      staleReason: `Official register moved from Rev ${wb.expectedRegisterRev ?? 'unknown'} to Rev ${currentRegisterRevision} after approval.`,
+    };
+  }
+  const fieldName = corr.fieldName as CorrectionFieldName;
+  if (fieldName === 'semester_cgpa' && corr.semesterNumber) {
+    const maxRevForTargetSem = semRows
+      .filter((r) => r.programmeType === programmeType && r.semesterNumber === corr.semesterNumber)
+      .reduce((max, r) => Math.max(max, r.registerRevision), 0);
+    if (maxRevForTargetSem > wb.expectedRegisterRev) {
+      return {
+        isWritebackStale: true,
+        staleReason: `Semester ${corr.semesterNumber} already has a newer verified record (Rev ${maxRevForTargetSem}).`,
+      };
+    }
+  }
+  if (isContactCorrectionField(fieldName)) {
+    const delta = wb.payloadDelta ?? {};
+    const expectedContactRev =
+      typeof delta.source_contact_revision === 'number'
+        ? delta.source_contact_revision
+        : null;
+    if (expectedContactRev !== null && currentContactRevision !== expectedContactRev) {
+      return {
+        isWritebackStale: true,
+        staleReason: `Contact details changed through Season Registration or another update (contact rev ${expectedContactRev} → ${currentContactRevision}) after approval.`,
+      };
+    }
+  }
+  return { isWritebackStale: false, staleReason: null };
 }
 
 @Injectable()
@@ -140,24 +206,27 @@ export class RecordsService {
           isNull(userRoleAssignments.revokedAt),
         ),
       )
+      .for('share')
       .limit(1);
 
     if (!grant) {
-      await tx.insert(auditEvents).values({
-        seasonId,
-        actorUserId: actor.userId,
-        actingRoleContext: actor.activeRoleContext,
-        targetStudentUserId: actor.userId,
-        entityType: 'placement_season',
-        entityId: seasonId,
-        action: 'CROSS_SEASON_ACCESS_DENIED',
-        reason: 'Student lacks active season role grant for academic records.',
-        requestId,
-      });
-      throw new AccessError(
-        HttpStatus.FORBIDDEN,
-        'CROSS_SEASON_ACCESS_FORBIDDEN',
-        'You do not have access to this placement season.',
+      throw new DenialWithAuditError(
+        new AccessError(
+          HttpStatus.FORBIDDEN,
+          'CROSS_SEASON_ACCESS_FORBIDDEN',
+          'You do not have access to this placement season.',
+        ),
+        {
+          seasonId,
+          actorUserId: actor.userId,
+          actingRoleContext: actor.activeRoleContext,
+          targetStudentUserId: actor.userId,
+          entityType: 'placement_season',
+          entityId: seasonId,
+          action: 'CROSS_SEASON_ACCESS_DENIED',
+          reason: 'Student lacks active season role grant for academic records.',
+          requestId,
+        },
       );
     }
   }
@@ -185,6 +254,7 @@ export class RecordsService {
           isNull(userRoleAssignments.revokedAt),
         ),
       )
+      .for('share')
       .limit(1);
 
     if (!grant) {
@@ -271,16 +341,74 @@ export class RecordsService {
       }));
   }
 
+  private async resolveReplacementsMap(
+    dbOrTx: DatabaseClient['db'] | TxDb,
+    rows: Array<typeof academicCorrectionRequests.$inferSelect>,
+  ): Promise<Map<string, { id: string; status: CorrectionRequestItem['status'] | null }>> {
+    const map = new Map<string, { id: string; status: CorrectionRequestItem['status'] | null }>();
+    const supersededRows = rows.filter((r) => r.status === 'SUPERSEDED_STALE');
+    if (supersededRows.length === 0) return map;
+
+    const supersededIds = supersededRows.map((r) => r.id);
+    const reissueEvents = await dbOrTx
+      .select({
+        entityId: auditEvents.entityId,
+        metadataRedacted: auditEvents.metadataRedacted,
+      })
+      .from(auditEvents)
+      .where(
+        and(
+          eq(auditEvents.entityType, 'academic_correction_request'),
+          eq(auditEvents.action, 'ACADEMIC_CORRECTION_STALE_REISSUED'),
+          inArray(auditEvents.entityId, supersededIds),
+        ),
+      );
+
+    const replacementIdByOldId = new Map<string, string>();
+    for (const r of supersededRows) {
+      if (r.supersededByCorrectionId) {
+        replacementIdByOldId.set(r.id, r.supersededByCorrectionId);
+      }
+    }
+    for (const ev of reissueEvents) {
+      const meta = ev.metadataRedacted as Record<string, unknown> | null;
+      const repId = typeof meta?.replacement_correction_id === 'string' ? meta.replacement_correction_id : null;
+      if (repId) replacementIdByOldId.set(ev.entityId, repId);
+    }
+
+    const repIds = Array.from(new Set(replacementIdByOldId.values()));
+    if (repIds.length === 0) return map;
+
+    const repRows = await dbOrTx
+      .select({
+        id: academicCorrectionRequests.id,
+        status: academicCorrectionRequests.status,
+      })
+      .from(academicCorrectionRequests)
+      .where(inArray(academicCorrectionRequests.id, repIds));
+    const statusById = new Map(repRows.map((r) => [r.id, r.status]));
+
+    for (const [oldId, repId] of replacementIdByOldId.entries()) {
+      map.set(oldId, { id: repId, status: statusById.get(repId) ?? null });
+    }
+    return map;
+  }
+
   private async toCorrectionItem(
     dbOrTx: DatabaseClient['db'] | TxDb,
     row: typeof academicCorrectionRequests.$inferSelect,
     reviewerNameById: Map<string, string>,
     writebackById: Map<string, typeof writebackRecords.$inferSelect>,
+    replacementsByOldId?: Map<string, { id: string; status: CorrectionRequestItem['status'] | null }>,
   ): Promise<CorrectionRequestItem> {
     const wb = row.writebackId ? writebackById.get(row.writebackId) : undefined;
     const reviewerLabel = row.reviewedByUserId
       ? reviewerNameById.get(row.reviewedByUserId) ?? 'Authorized T&P Reviewer'
       : null;
+    const supersededByLabel = row.supersededByUserId
+      ? reviewerNameById.get(row.supersededByUserId) ?? 'Authorized T&P Reviewer'
+      : null;
+    const replacement = replacementsByOldId?.get(row.id);
 
     return {
       id: row.id,
@@ -289,7 +417,9 @@ export class RecordsService {
       semesterNumber: row.semesterNumber ?? null,
       scoreScale: row.scoreScale ?? null,
       sourceRegisterRevision: row.sourceRegisterRevision,
+      sourceContactRevision: row.sourceContactRevision ?? null,
       currentValueSnapshot: row.currentValueSnapshot ?? null,
+      currentValueScaleSnapshot: row.currentValueScaleSnapshot ?? null,
       proposedValue: row.proposedValue,
       reason: row.reason,
       evidenceRef: row.evidenceRef ?? null,
@@ -297,6 +427,11 @@ export class RecordsService {
       reviewedByLabel: reviewerLabel,
       reviewReason: row.reviewReason ?? null,
       reviewedAt: row.reviewedAt ? row.reviewedAt.toISOString() : null,
+      supersededByLabel,
+      supersededReason: row.supersededReason ?? null,
+      supersededAt: row.supersededAt ? row.supersededAt.toISOString() : null,
+      supersededByCorrectionId: replacement?.id ?? row.supersededByCorrectionId ?? null,
+      supersededByCorrectionStatus: replacement?.status ?? null,
       writebackIdempotencyKey: wb?.writebackIdempotencyKey ?? null,
       writebackStatus: wb?.status ?? null,
       ackId: wb?.ackId ?? null,
@@ -317,8 +452,9 @@ export class RecordsService {
     assertUuid(seasonId, 'INVALID_SEASON_ID', 'Invalid placement season identifier.');
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
 
       const [season] = await tx
         .select()
@@ -410,7 +546,11 @@ export class RecordsService {
         .orderBy(desc(academicCorrectionRequests.createdAt));
 
       const reviewerIds = Array.from(
-        new Set(corrRows.map((c) => c.reviewedByUserId).filter((x): x is string => Boolean(x))),
+        new Set(
+          corrRows
+            .flatMap((c) => [c.reviewedByUserId, c.supersededByUserId])
+            .filter((x): x is string => Boolean(x)),
+        ),
       );
       const reviewerNameById = new Map<string, string>();
       if (reviewerIds.length > 0) {
@@ -433,9 +573,12 @@ export class RecordsService {
         for (const wb of wbs) writebackById.set(wb.id, wb);
       }
 
+      const replacementsByOldId = await this.resolveReplacementsMap(tx, corrRows);
       const corrections: CorrectionRequestItem[] = [];
       for (const c of corrRows) {
-        corrections.push(await this.toCorrectionItem(tx, c, reviewerNameById, writebackById));
+        corrections.push(
+          await this.toCorrectionItem(tx, c, reviewerNameById, writebackById, replacementsByOldId),
+        );
       }
 
       return {
@@ -500,7 +643,8 @@ export class RecordsService {
         })),
         corrections,
       };
-    });
+      }),
+    );
   }
 
   async submitCorrectionRequest(
@@ -522,8 +666,9 @@ export class RecordsService {
     const dto = parsed.data;
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
 
       const memRes = await tx.execute<typeof seasonMemberships.$inferSelect>(
         sql`SELECT * FROM "app"."season_memberships"
@@ -611,7 +756,7 @@ export class RecordsService {
         .from(academicSemesterRecords)
         .where(eq(academicSemesterRecords.seasonMembershipId, rawMem.id));
 
-      const currentValueSnapshot = readCurrentFieldValue({
+      const currentSnapshot = readCurrentFieldValueAndScale({
         fieldName: dto.fieldName,
         semesterNumber: validated.normalizedSemesterNumber,
         userFullName: userRow?.fullName ?? '',
@@ -620,15 +765,27 @@ export class RecordsService {
         semRows,
       });
 
-      if (currentValueSnapshot !== null && currentValueSnapshot === validated.normalizedValue) {
+      if (
+        isUnchangedCorrectionValue({
+          fieldName: dto.fieldName,
+          currentValue: currentSnapshot.value,
+          currentScale: currentSnapshot.scale,
+          proposedValue: validated.normalizedValue,
+          proposedScale: validated.normalizedScoreScale,
+        })
+      ) {
         throw new AccessError(
           HttpStatus.BAD_REQUEST,
           'NO_CHANGE_REQUESTED',
-          'The requested value matches the current recorded value.',
+          'The requested value and scale match the current recorded value.',
         );
       }
 
-      // Check duplicate open SUBMITTED request cleanly via SAVEPOINT so outer tx stays healthy
+      const sourceContactRevision = isContactCorrectionField(dto.fieldName)
+        ? (profile?.contactRevision ?? 0)
+        : null;
+
+      // Check duplicate open SUBMITTED / APPROVED_PENDING_REGISTER_SYNC request cleanly via SAVEPOINT
       let inserted: typeof academicCorrectionRequests.$inferSelect | undefined;
       try {
         await tx.execute(sql`SAVEPOINT sp_insert_correction`);
@@ -642,7 +799,9 @@ export class RecordsService {
             semesterNumber: validated.normalizedSemesterNumber,
             scoreScale: validated.normalizedScoreScale,
             sourceRegisterRevision: profile?.registerRevision ?? 0,
-            currentValueSnapshot,
+            sourceContactRevision,
+            currentValueSnapshot: currentSnapshot.value,
+            currentValueScaleSnapshot: currentSnapshot.scale,
             proposedValue: validated.normalizedValue,
             reason: dto.reason,
             evidenceRef: dto.evidenceRef,
@@ -693,7 +852,8 @@ export class RecordsService {
 
       const item = await this.toCorrectionItem(tx, inserted, new Map(), new Map());
       return { item, idempotentReplay: false };
-    });
+      }),
+    );
   }
 
   async listReviewQueue(
@@ -712,9 +872,13 @@ export class RecordsService {
     }
     if (
       filters.status &&
-      ['SUBMITTED', 'APPROVED_PENDING_REGISTER_SYNC', 'RECONCILED_WITH_REGISTER', 'REJECTED'].includes(
-        filters.status,
-      )
+      [
+        'SUBMITTED',
+        'APPROVED_PENDING_REGISTER_SYNC',
+        'RECONCILED_WITH_REGISTER',
+        'REJECTED',
+        'SUPERSEDED_STALE',
+      ].includes(filters.status)
     ) {
       conditions.push(
         eq(
@@ -723,7 +887,8 @@ export class RecordsService {
             | 'SUBMITTED'
             | 'APPROVED_PENDING_REGISTER_SYNC'
             | 'RECONCILED_WITH_REGISTER'
-            | 'REJECTED',
+            | 'REJECTED'
+            | 'SUPERSEDED_STALE',
         ),
       );
     }
@@ -757,7 +922,7 @@ export class RecordsService {
     const userIds = Array.from(
       new Set([
         ...memberships.map((m) => m.userId),
-        ...rows.map((r) => r.reviewedByUserId).filter((x): x is string => Boolean(x)),
+        ...rows.flatMap((r) => [r.reviewedByUserId, r.supersededByUserId]).filter((x): x is string => Boolean(x)),
       ]),
     );
     const userRows = await db
@@ -792,6 +957,7 @@ export class RecordsService {
       for (const wb of wbs) wbById.set(wb.id, wb);
     }
 
+    const replacementsByOldId = await this.resolveReplacementsMap(db, rows);
     const impactedCache = new Map<
       string,
       Awaited<ReturnType<RecordsService['getImpactedDrives']>>
@@ -802,14 +968,34 @@ export class RecordsService {
       if (!mem) continue;
       const profile = profileByMemId.get(mem.id);
       const currentRegisterRevision = profile?.registerRevision ?? 0;
+      const currentContactRevision = profile?.contactRevision ?? 0;
       const studentName = userNameById.get(mem.userId) ?? '';
-      const currentLiveValue = readCurrentFieldValue({
+      const memSemRows = semByMemId.get(mem.id) ?? [];
+      const liveState = readCurrentFieldValueAndScale({
         fieldName: row.fieldName as CorrectionFieldName,
         semesterNumber: row.semesterNumber ?? null,
         userFullName: studentName,
         membershipBranch: mem.programmeBranch,
         profile,
-        semRows: semByMemId.get(mem.id) ?? [],
+        semRows: memSemRows,
+      });
+
+      const scaleDrifted =
+        isScoreCorrectionField(row.fieldName as CorrectionFieldName) &&
+        row.currentValueSnapshot !== null &&
+        liveState.scale !== row.currentValueScaleSnapshot;
+      const contactDrifted =
+        isContactCorrectionField(row.fieldName as CorrectionFieldName) &&
+        row.sourceContactRevision !== null &&
+        currentContactRevision !== row.sourceContactRevision;
+      const wb = row.writebackId ? wbById.get(row.writebackId) : undefined;
+      const wbStale = evaluateWritebackStaleness({
+        corr: row,
+        wb,
+        programmeType: mem.programmeType,
+        currentRegisterRevision,
+        currentContactRevision,
+        semRows: memSemRows,
       });
 
       let impacted = impactedCache.get(mem.id);
@@ -818,7 +1004,17 @@ export class RecordsService {
         impactedCache.set(mem.id, impacted);
       }
 
-      const base = await this.toCorrectionItem(db, row, userNameById, wbById);
+      const base = await this.toCorrectionItem(
+        db,
+        row,
+        userNameById,
+        wbById,
+        replacementsByOldId,
+      );
+      const isOpen =
+        row.status !== 'RECONCILED_WITH_REGISTER' &&
+        row.status !== 'REJECTED' &&
+        row.status !== 'SUPERSEDED_STALE';
       items.push({
         ...base,
         seasonCode: seasonCodeById.get(row.seasonId) ?? '',
@@ -827,12 +1023,17 @@ export class RecordsService {
         studentFullName: studentName,
         programmeType: mem.programmeType,
         programmeBranch: mem.programmeBranch,
-        currentLiveValue,
+        currentLiveValue: liveState.value,
+        currentLiveScoreScale: liveState.scale,
         currentRegisterRevision,
+        currentContactRevision,
         isStaleSource:
-          row.status !== 'RECONCILED_WITH_REGISTER' &&
-          row.status !== 'REJECTED' &&
-          currentRegisterRevision > row.sourceRegisterRevision,
+          isOpen &&
+          (currentRegisterRevision > row.sourceRegisterRevision ||
+            scaleDrifted ||
+            contactDrifted),
+        isWritebackStale: wbStale.isWritebackStale,
+        staleReason: wbStale.staleReason,
         impactedDrives: impacted,
       });
     }
@@ -843,6 +1044,7 @@ export class RecordsService {
       APPROVED_PENDING_REGISTER_SYNC: 1,
       RECONCILED_WITH_REGISTER: 2,
       REJECTED: 3,
+      SUPERSEDED_STALE: 4,
     };
     return items.sort((a, b) => {
       const rankDiff = (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9);
@@ -869,12 +1071,13 @@ export class RecordsService {
     const dto = parsed.data;
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      await this.assertActiveAdminInTx(tx, actor);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveAdminInTx(tx, actor);
 
-      const lockedRes = await tx.execute<{ id: string }>(
-        sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
-      );
+        const lockedRes = await tx.execute<{ id: string }>(
+          sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
+        );
       if (!lockedRes.rows[0]) {
         throw new AccessError(
           HttpStatus.NOT_FOUND,
@@ -892,6 +1095,10 @@ export class RecordsService {
         throw new AccessError(HttpStatus.NOT_FOUND, 'CORRECTION_NOT_FOUND', 'Correction request was not found.');
       }
 
+      // Lock order: academic_correction_requests -> season_memberships -> student_profiles
+      await tx.execute(
+        sql`SELECT "id" FROM "app"."season_memberships" WHERE "id" = ${corr.seasonMembershipId} FOR UPDATE`,
+      );
       const [mem] = await tx
         .select()
         .from(seasonMemberships)
@@ -903,21 +1110,23 @@ export class RecordsService {
 
       // CONFIRMED hard ban: reviewer may NEVER decide their own correction request
       if (actor.userId === mem.userId || actor.userId === corr.requestedByUserId) {
-        await tx.insert(auditEvents).values({
-          seasonId: corr.seasonId,
-          actorUserId: actor.userId,
-          actingRoleContext: actor.activeRoleContext,
-          targetStudentUserId: mem.userId,
-          entityType: 'academic_correction_request',
-          entityId: corr.id,
-          action: 'SELF_ACTION_DENIED',
-          reason: 'Reviewer attempted to decide own academic correction request.',
-          requestId,
-        });
-        throw new AccessError(
-          HttpStatus.FORBIDDEN,
-          'SELF_ACTION_FORBIDDEN',
-          'You cannot review or approve a correction request for your own record.',
+        throw new DenialWithAuditError(
+          new AccessError(
+            HttpStatus.FORBIDDEN,
+            'SELF_ACTION_FORBIDDEN',
+            'You cannot review or approve a correction request for your own record.',
+          ),
+          {
+            seasonId: corr.seasonId,
+            actorUserId: actor.userId,
+            actingRoleContext: actor.activeRoleContext,
+            targetStudentUserId: mem.userId,
+            entityType: 'academic_correction_request',
+            entityId: corr.id,
+            action: 'SELF_ACTION_DENIED',
+            reason: 'Reviewer attempted to decide own academic correction request.',
+            requestId,
+          },
         );
       }
 
@@ -947,12 +1156,41 @@ export class RecordsService {
         .limit(1);
 
       const currentRegisterRevision = profile?.registerRevision ?? 0;
-      const isStale = currentRegisterRevision > corr.sourceRegisterRevision;
+      const currentContactRevision = profile?.contactRevision ?? 0;
+      const [userRow] = await tx
+        .select({ fullName: users.fullName })
+        .from(users)
+        .where(eq(users.id, mem.userId))
+        .limit(1);
+      const semRowsForStale = await tx
+        .select()
+        .from(academicSemesterRecords)
+        .where(eq(academicSemesterRecords.seasonMembershipId, mem.id));
+      const liveAtDecision = readCurrentFieldValueAndScale({
+        fieldName: corr.fieldName as CorrectionFieldName,
+        semesterNumber: corr.semesterNumber ?? null,
+        userFullName: userRow?.fullName ?? '',
+        membershipBranch: mem.programmeBranch,
+        profile,
+        semRows: semRowsForStale,
+      });
+      const scaleChanged =
+        isScoreCorrectionField(corr.fieldName as CorrectionFieldName) &&
+        corr.currentValueSnapshot !== null &&
+        liveAtDecision.scale !== corr.currentValueScaleSnapshot;
+      const contactChangedSinceSubmit =
+        isContactCorrectionField(corr.fieldName as CorrectionFieldName) &&
+        corr.sourceContactRevision !== null &&
+        currentContactRevision !== corr.sourceContactRevision;
+      const isStale =
+        currentRegisterRevision > corr.sourceRegisterRevision ||
+        scaleChanged ||
+        contactChangedSinceSubmit;
       if (dto.decision === 'APPROVE' && isStale && !dto.acknowledgeStaleSource) {
         throw new AccessError(
           HttpStatus.CONFLICT,
           'STALE_SOURCE_REVISION',
-          'A newer authoritative record revision exists since this request was submitted. Review the latest value and confirm before approving.',
+          'The official record or score scale changed since this request was submitted. Review the latest value and confirm before approving.',
         );
       }
 
@@ -982,8 +1220,12 @@ export class RecordsService {
               field_name: corr.fieldName,
               semester_number: corr.semesterNumber,
               score_scale: corr.scoreScale,
+              current_value_scale_snapshot: corr.currentValueScaleSnapshot,
               proposed_value: corr.proposedValue,
               source_register_revision: corr.sourceRegisterRevision,
+              source_contact_revision: isContactCorrectionField(corr.fieldName as CorrectionFieldName)
+                ? currentContactRevision
+                : null,
             },
             evidenceRef: corr.evidenceRef,
             verifiedByUserId: actor.userId,
@@ -1039,7 +1281,8 @@ export class RecordsService {
 
       const queueRows = await this.buildSingleReviewerItem(tx, updated!, mem, profile);
       return queueRows;
-    });
+      }),
+    );
   }
 
   async acknowledgeWriteback(
@@ -1060,12 +1303,13 @@ export class RecordsService {
     const dto = parsed.data;
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      await this.assertActiveAdminInTx(tx, actor);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveAdminInTx(tx, actor);
 
-      await tx.execute(
-        sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
-      );
+        await tx.execute(
+          sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
+        );
       const [corr] = await tx
         .select()
         .from(academicCorrectionRequests)
@@ -1075,6 +1319,10 @@ export class RecordsService {
         throw new AccessError(HttpStatus.NOT_FOUND, 'CORRECTION_NOT_FOUND', 'Correction request was not found.');
       }
 
+      // Lock order: academic_correction_requests -> season_memberships -> student_profiles
+      await tx.execute(
+        sql`SELECT "id" FROM "app"."season_memberships" WHERE "id" = ${corr.seasonMembershipId} FOR UPDATE`,
+      );
       const [mem] = await tx
         .select()
         .from(seasonMemberships)
@@ -1085,21 +1333,23 @@ export class RecordsService {
       }
 
       if (actor.userId === mem.userId || actor.userId === corr.requestedByUserId) {
-        await tx.insert(auditEvents).values({
-          seasonId: corr.seasonId,
-          actorUserId: actor.userId,
-          actingRoleContext: 'ADMIN',
-          targetStudentUserId: mem.userId,
-          entityType: 'academic_correction_request',
-          entityId: corr.id,
-          action: 'SELF_ACTION_DENIED',
-          reason: 'Reviewer attempted to acknowledge own academic correction writeback.',
-          requestId,
-        });
-        throw new AccessError(
-          HttpStatus.FORBIDDEN,
-          'SELF_ACTION_FORBIDDEN',
-          'You cannot reconcile a correction affecting your own record.',
+        throw new DenialWithAuditError(
+          new AccessError(
+            HttpStatus.FORBIDDEN,
+            'SELF_ACTION_FORBIDDEN',
+            'You cannot reconcile a correction affecting your own record.',
+          ),
+          {
+            seasonId: corr.seasonId,
+            actorUserId: actor.userId,
+            actingRoleContext: 'ADMIN',
+            targetStudentUserId: mem.userId,
+            entityType: 'academic_correction_request',
+            entityId: corr.id,
+            action: 'SELF_ACTION_DENIED',
+            reason: 'Reviewer attempted to acknowledge own academic correction writeback.',
+            requestId,
+          },
         );
       }
 
@@ -1210,6 +1460,16 @@ export class RecordsService {
         );
       }
 
+      // Strict consistent lock order: academic_correction_requests -> writeback_records -> season_memberships -> student_profiles -> academic_semester_records
+      await tx.execute(
+        sql`SELECT "id" FROM "app"."season_memberships" WHERE "id" = ${mem.id} FOR UPDATE`,
+      );
+      const [lockedMem] = await tx
+        .select()
+        .from(seasonMemberships)
+        .where(eq(seasonMemberships.id, mem.id))
+        .limit(1);
+
       await tx.execute(
         sql`SELECT "season_membership_id" FROM "app"."student_profiles" WHERE "season_membership_id" = ${mem.id} FOR UPDATE`,
       );
@@ -1220,14 +1480,30 @@ export class RecordsService {
         .limit(1);
 
       const currentRev = profile?.registerRevision ?? 0;
+      const currentContactRev = profile?.contactRevision ?? 0;
 
       // Reject out-of-order / stale acknowledgements even when writeback key matches and rev > currentRev
       if (wb.expectedRegisterRev === null || currentRev !== wb.expectedRegisterRev) {
         throw new AccessError(
           HttpStatus.CONFLICT,
           'REGISTER_STATE_CHANGED',
-          `The official record moved from revision ${wb.expectedRegisterRev ?? 'unknown'} to revision ${currentRev} after approval. Re-verify before updating.`,
+          `The official record moved from revision ${wb.expectedRegisterRev ?? 'unknown'} to revision ${currentRev} after approval. Use stale recovery to close or reissue this request before updating.`,
         );
+      }
+
+      const fieldName = corr.fieldName as CorrectionFieldName;
+      if (isContactCorrectionField(fieldName)) {
+        const expectedContactRev =
+          typeof delta.source_contact_revision === 'number'
+            ? delta.source_contact_revision
+            : null;
+        if (expectedContactRev !== null && currentContactRev !== expectedContactRev) {
+          throw new AccessError(
+            HttpStatus.CONFLICT,
+            'REGISTER_STATE_CHANGED',
+            `Contact details changed after approval (contact revision ${expectedContactRev} → ${currentContactRev}). Use stale recovery to review the latest registration contact values before updating.`,
+          );
+        }
       }
 
       if (dto.acknowledgedRegisterRev <= currentRev) {
@@ -1238,7 +1514,18 @@ export class RecordsService {
         );
       }
 
-      const fieldName = corr.fieldName as CorrectionFieldName;
+      if (
+        (fieldName === 'tenth_score' ||
+          fieldName === 'twelfth_score' ||
+          fieldName === 'ug_cgpa') &&
+        !corr.scoreScale
+      ) {
+        throw new AccessError(
+          HttpStatus.BAD_REQUEST,
+          'VALIDATION_ERROR',
+          'Missing explicit score scale on approved score correction.',
+        );
+      }
       let existingSemRows: Array<typeof academicSemesterRecords.$inferSelect> = [];
       if (fieldName === 'semester_cgpa') {
         if (!corr.semesterNumber) {
@@ -1331,17 +1618,28 @@ export class RecordsService {
         profileUpdates.hasActiveBacklog = corr.proposedValue === 'true';
       } else if (fieldName === 'tenth_score') {
         profileUpdates.tenthScore = corr.proposedValue;
-        profileUpdates.tenthScoreScale = corr.scoreScale ?? 'PERCENTAGE';
+        profileUpdates.tenthScoreScale = corr.scoreScale!;
       } else if (fieldName === 'twelfth_score') {
         profileUpdates.twelfthScore = corr.proposedValue;
-        profileUpdates.twelfthScoreScale = corr.scoreScale ?? 'PERCENTAGE';
+        profileUpdates.twelfthScoreScale = corr.scoreScale!;
       } else if (fieldName === 'ug_cgpa') {
         profileUpdates.ugCgpa = corr.proposedValue;
-        profileUpdates.ugScoreScale = corr.scoreScale ?? 'CGPA_10';
+        profileUpdates.ugScoreScale = corr.scoreScale!;
       } else if (fieldName === 'personal_email') {
         profileUpdates.personalEmail = corr.proposedValue;
+        profileUpdates.contactRevision = currentContactRev + 1;
       } else if (fieldName === 'contact_number') {
         profileUpdates.contactNumber = corr.proposedValue;
+        profileUpdates.contactRevision = currentContactRev + 1;
+      }
+
+      if (isContactCorrectionField(fieldName) && lockedMem) {
+        // Shared concurrency token (PM-10): advancing season_memberships.version prevents
+        // stale open Season Registration tabs from overwriting confirmed contact corrections.
+        await tx
+          .update(seasonMemberships)
+          .set({ version: lockedMem.version + 1, updatedAt: effectiveAt })
+          .where(eq(seasonMemberships.id, lockedMem.id));
       }
 
       if (profile) {
@@ -1401,11 +1699,310 @@ export class RecordsService {
         .where(eq(studentProfiles.seasonMembershipId, mem.id))
         .limit(1);
 
+      const [updatedMem] = await tx
+        .select()
+        .from(seasonMemberships)
+        .where(eq(seasonMemberships.id, mem.id))
+        .limit(1);
+
       return {
-        item: await this.buildSingleReviewerItem(tx, updatedCorr!, mem, updatedProfile),
+        item: await this.buildSingleReviewerItem(tx, updatedCorr!, updatedMem ?? mem, updatedProfile),
         idempotentReplay: false,
       };
-    });
+      }),
+    );
+  }
+
+  async resolveStaleCorrection(
+    actor: RequestAuthContext,
+    correctionId: string,
+    rawBody: unknown,
+    requestId?: string,
+  ): Promise<{ closedItem: ReviewerCorrectionItem; replacementItem: ReviewerCorrectionItem | null }> {
+    assertUuid(correctionId, 'INVALID_CORRECTION_ID', 'Invalid correction request identifier.');
+    const parsed = ResolveStaleCorrectionSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new AccessError(
+        HttpStatus.BAD_REQUEST,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message ?? 'Invalid stale-recovery payload.',
+      );
+    }
+    const dto = parsed.data;
+    const { db } = this.requireDb();
+
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveAdminInTx(tx, actor);
+
+        // Consistent lock order: academic_correction_requests -> writeback_records -> season_memberships -> student_profiles -> academic_semester_records
+      await tx.execute(
+        sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
+      );
+      const [corr] = await tx
+        .select()
+        .from(academicCorrectionRequests)
+        .where(eq(academicCorrectionRequests.id, correctionId))
+        .limit(1);
+      if (!corr) {
+        throw new AccessError(HttpStatus.NOT_FOUND, 'CORRECTION_NOT_FOUND', 'Correction request was not found.');
+      }
+
+      if (!corr.writebackId) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'INVALID_STATE',
+          'No pending register writeback exists for this correction request.',
+        );
+      }
+
+      await tx.execute(
+        sql`SELECT "id" FROM "app"."writeback_records" WHERE "id" = ${corr.writebackId} FOR UPDATE`,
+      );
+      const [wb] = await tx
+        .select()
+        .from(writebackRecords)
+        .where(eq(writebackRecords.id, corr.writebackId))
+        .limit(1);
+      if (!wb) {
+        throw new AccessError(HttpStatus.NOT_FOUND, 'WRITEBACK_NOT_FOUND', 'Writeback envelope missing.');
+      }
+
+      await tx.execute(
+        sql`SELECT "id" FROM "app"."season_memberships" WHERE "id" = ${corr.seasonMembershipId} FOR UPDATE`,
+      );
+      const [mem] = await tx
+        .select()
+        .from(seasonMemberships)
+        .where(eq(seasonMemberships.id, corr.seasonMembershipId))
+        .limit(1);
+      if (!mem) {
+        throw new AccessError(HttpStatus.NOT_FOUND, 'RECORD_NOT_FOUND', 'Student membership not found.');
+      }
+
+      if (actor.userId === mem.userId || actor.userId === corr.requestedByUserId) {
+        throw new DenialWithAuditError(
+          new AccessError(
+            HttpStatus.FORBIDDEN,
+            'SELF_ACTION_FORBIDDEN',
+            'You cannot resolve or reissue a correction affecting your own record.',
+          ),
+          {
+            seasonId: corr.seasonId,
+            actorUserId: actor.userId,
+            actingRoleContext: 'ADMIN',
+            targetStudentUserId: mem.userId,
+            entityType: 'academic_correction_request',
+            entityId: corr.id,
+            action: 'SELF_ACTION_DENIED',
+            reason: 'Reviewer attempted to resolve own stale correction request.',
+            requestId,
+          },
+        );
+      }
+
+      if (corr.status !== 'APPROVED_PENDING_REGISTER_SYNC') {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'INVALID_STATE',
+          'Only approved corrections awaiting register confirmation can use stale recovery.',
+        );
+      }
+      if (wb.status !== 'PENDING_WRITEBACK' && wb.status !== 'DISPATCHED_UNACKNOWLEDGED') {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'INVALID_WRITEBACK_STATUS',
+          'This register update is already closed or reconciled.',
+        );
+      }
+      if (corr.version !== dto.expectedVersion) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'VERSION_CONFLICT',
+          'This request changed in another session. Reload before resolving.',
+        );
+      }
+
+      await tx.execute(
+        sql`SELECT "season_membership_id" FROM "app"."student_profiles" WHERE "season_membership_id" = ${mem.id} FOR UPDATE`,
+      );
+      const [profile] = await tx
+        .select()
+        .from(studentProfiles)
+        .where(eq(studentProfiles.seasonMembershipId, mem.id))
+        .limit(1);
+
+      const fieldName = corr.fieldName as CorrectionFieldName;
+      if (fieldName === 'semester_cgpa') {
+        await tx.execute(
+          sql`SELECT "id" FROM "app"."academic_semester_records" WHERE "season_membership_id" = ${mem.id} FOR UPDATE`,
+        );
+      }
+      const semRows = await tx
+        .select()
+        .from(academicSemesterRecords)
+        .where(eq(academicSemesterRecords.seasonMembershipId, mem.id));
+
+      const currentRegisterRevision = profile?.registerRevision ?? 0;
+      const currentContactRevision = profile?.contactRevision ?? 0;
+      const staleness = evaluateWritebackStaleness({
+        corr,
+        wb,
+        programmeType: mem.programmeType,
+        currentRegisterRevision,
+        currentContactRevision,
+        semRows,
+      });
+      if (!staleness.isWritebackStale) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'NOT_STALE',
+          'This pending update matches the current official record revision and can be confirmed directly instead of closing as stale.',
+        );
+      }
+
+      const [studentUser] = await tx
+        .select({ fullName: users.fullName })
+        .from(users)
+        .where(eq(users.id, mem.userId))
+        .limit(1);
+      const freshLive = readCurrentFieldValueAndScale({
+        fieldName,
+        semesterNumber: corr.semesterNumber ?? null,
+        userFullName: studentUser?.fullName ?? '',
+        membershipBranch: mem.programmeBranch,
+        profile,
+        semRows,
+      });
+
+      if (
+        dto.action === 'REISSUE_PENDING_APPROVAL' &&
+        isUnchangedCorrectionValue({
+          fieldName,
+          currentValue: freshLive.value,
+          currentScale: freshLive.scale,
+          proposedValue: corr.proposedValue,
+          proposedScale: corr.scoreScale ?? null,
+        })
+      ) {
+        throw new AccessError(
+          HttpStatus.CONFLICT,
+          'NO_CHANGE_NEEDED',
+          'The fresh official record already matches the requested value and scale. Use Close Stale Update instead of reissuing.',
+        );
+      }
+
+      const clockRes = await tx.execute<{ effective_at: Date }>(
+        sql`SELECT clock_timestamp() AS effective_at`,
+      );
+      const effectiveAt = new Date(clockRes.rows[0]?.effective_at ?? new Date());
+
+      // Close the obsolete pending writeback envelope without overwriting its original key or payload
+      await tx
+        .update(writebackRecords)
+        .set({
+          status: 'CONFLICT_REJECTED',
+          lastErrorCode:
+            dto.action === 'CLOSE_STALE'
+              ? 'STALE_CLOSED_BY_ADMIN'
+              : 'STALE_SUPERSEDED_FOR_REISSUE',
+          updatedAt: effectiveAt,
+        })
+        .where(eq(writebackRecords.id, wb.id));
+
+      // Close old row first so `uq_academic_correction_active_field` releases inside this transaction
+      const [closedRow] = await tx
+        .update(academicCorrectionRequests)
+        .set({
+          status: 'SUPERSEDED_STALE',
+          supersededByUserId: actor.userId,
+          supersededReason: dto.resolutionReason,
+          supersededAt: effectiveAt,
+          version: corr.version + 1,
+          updatedAt: effectiveAt,
+        })
+        .where(eq(academicCorrectionRequests.id, corr.id))
+        .returning();
+
+      let replacementRow: typeof academicCorrectionRequests.$inferSelect | null = null;
+      if (dto.action === 'REISSUE_PENDING_APPROVAL') {
+        const reissueKey = `corr_reissue_${randomUUID().replaceAll('-', '')}`;
+        const reissueHash = sha256Hex(
+          canonicalizeCorrectionPayload({
+            seasonId: corr.seasonId,
+            userId: corr.requestedByUserId,
+            fieldName,
+            semesterNumber: corr.semesterNumber ?? null,
+            scoreScale: corr.scoreScale ?? null,
+            proposedValue: corr.proposedValue,
+            reason: corr.reason,
+            evidenceRef: corr.evidenceRef ?? null,
+          }),
+        );
+
+        const [inserted] = await tx
+          .insert(academicCorrectionRequests)
+          .values({
+            seasonId: corr.seasonId,
+            seasonMembershipId: mem.id,
+            requestedByUserId: corr.requestedByUserId,
+            fieldName,
+            semesterNumber: corr.semesterNumber ?? null,
+            scoreScale: corr.scoreScale ?? null,
+            sourceRegisterRevision: currentRegisterRevision,
+            sourceContactRevision: isContactCorrectionField(fieldName)
+              ? currentContactRevision
+              : null,
+            currentValueSnapshot: freshLive.value,
+            currentValueScaleSnapshot: freshLive.scale,
+            proposedValue: corr.proposedValue,
+            reason: corr.reason,
+            evidenceRef: corr.evidenceRef ?? null,
+            idempotencyKey: reissueKey,
+            payloadSha256: reissueHash,
+            status: 'SUBMITTED',
+            createdAt: effectiveAt,
+            updatedAt: effectiveAt,
+          })
+          .returning();
+        replacementRow = inserted ?? null;
+
+        // Keep superseded_by_correction_id null on the terminal row so the DB trigger has zero
+        // exceptions to terminal immutability; the replacement ID is stored atomically in audit_events.
+      }
+
+      await tx.insert(auditEvents).values({
+        seasonId: corr.seasonId,
+        actorUserId: actor.userId,
+        actingRoleContext: 'ADMIN',
+        targetStudentUserId: mem.userId,
+        entityType: 'academic_correction_request',
+        entityId: corr.id,
+        action:
+          dto.action === 'CLOSE_STALE'
+            ? 'ACADEMIC_CORRECTION_STALE_CLOSED'
+            : 'ACADEMIC_CORRECTION_STALE_REISSUED',
+        reason: dto.resolutionReason,
+        metadataRedacted: {
+          field_name: corr.fieldName,
+          old_writeback_key: wb.writebackIdempotencyKey,
+          expected_register_rev: wb.expectedRegisterRev,
+          current_register_rev: currentRegisterRevision,
+          current_contact_rev: currentContactRevision,
+          stale_reason: staleness.staleReason,
+          replacement_correction_id: replacementRow?.id ?? null,
+        },
+        requestId,
+      });
+
+      return {
+        closedItem: await this.buildSingleReviewerItem(tx, closedRow!, mem, profile),
+        replacementItem: replacementRow
+          ? await this.buildSingleReviewerItem(tx, replacementRow, mem, profile)
+          : null,
+      };
+      }),
+    );
   }
 
   private async buildSingleReviewerItem(
@@ -1423,6 +2020,9 @@ export class RecordsService {
     const userIds = [mem.userId];
     if (corr.reviewedByUserId && !userIds.includes(corr.reviewedByUserId)) {
       userIds.push(corr.reviewedByUserId);
+    }
+    if (corr.supersededByUserId && !userIds.includes(corr.supersededByUserId)) {
+      userIds.push(corr.supersededByUserId);
     }
     const userRows = await tx
       .select({ id: users.id, fullName: users.fullName })
@@ -1446,9 +2046,46 @@ export class RecordsService {
       .where(eq(academicSemesterRecords.seasonMembershipId, mem.id));
     const studentName = userNameById.get(mem.userId) ?? '';
     const currentRegisterRevision = profile?.registerRevision ?? 0;
+    const currentContactRevision = profile?.contactRevision ?? 0;
+    const liveState = readCurrentFieldValueAndScale({
+      fieldName: corr.fieldName as CorrectionFieldName,
+      semesterNumber: corr.semesterNumber ?? null,
+      userFullName: studentName,
+      membershipBranch: mem.programmeBranch,
+      profile,
+      semRows,
+    });
+    const wb = corr.writebackId ? wbById.get(corr.writebackId) : undefined;
+    const wbStale = evaluateWritebackStaleness({
+      corr,
+      wb,
+      programmeType: mem.programmeType,
+      currentRegisterRevision,
+      currentContactRevision,
+      semRows,
+    });
+    const scaleDrifted =
+      isScoreCorrectionField(corr.fieldName as CorrectionFieldName) &&
+      corr.currentValueSnapshot !== null &&
+      liveState.scale !== corr.currentValueScaleSnapshot;
+    const contactDrifted =
+      isContactCorrectionField(corr.fieldName as CorrectionFieldName) &&
+      corr.sourceContactRevision !== null &&
+      currentContactRevision !== corr.sourceContactRevision;
 
-    const base = await this.toCorrectionItem(tx, corr, userNameById, wbById);
+    const replacementsByOldId = await this.resolveReplacementsMap(tx, [corr]);
+    const base = await this.toCorrectionItem(
+      tx,
+      corr,
+      userNameById,
+      wbById,
+      replacementsByOldId,
+    );
     const impacted = await this.getImpactedDrives(tx, mem.id);
+    const isOpen =
+      corr.status !== 'RECONCILED_WITH_REGISTER' &&
+      corr.status !== 'REJECTED' &&
+      corr.status !== 'SUPERSEDED_STALE';
 
     return {
       ...base,
@@ -1458,19 +2095,17 @@ export class RecordsService {
       studentFullName: studentName,
       programmeType: mem.programmeType,
       programmeBranch: mem.programmeBranch,
-      currentLiveValue: readCurrentFieldValue({
-        fieldName: corr.fieldName as CorrectionFieldName,
-        semesterNumber: corr.semesterNumber ?? null,
-        userFullName: studentName,
-        membershipBranch: mem.programmeBranch,
-        profile,
-        semRows,
-      }),
+      currentLiveValue: liveState.value,
+      currentLiveScoreScale: liveState.scale,
       currentRegisterRevision,
+      currentContactRevision,
       isStaleSource:
-        corr.status !== 'RECONCILED_WITH_REGISTER' &&
-        corr.status !== 'REJECTED' &&
-        currentRegisterRevision > corr.sourceRegisterRevision,
+        isOpen &&
+        (currentRegisterRevision > corr.sourceRegisterRevision ||
+          scaleDrifted ||
+          contactDrifted),
+      isWritebackStale: wbStale.isWritebackStale,
+      staleReason: wbStale.staleReason,
       impactedDrives: impacted,
     };
   }

@@ -1,6 +1,11 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertSafeAppMode, type AppMode, type NodeEnv } from '@placemd/contracts';
+import {
+  assertSafeAppMode,
+  classifyResumeLink,
+  type AppMode,
+  type NodeEnv,
+} from '@placemd/contracts';
 import { and, eq, sql } from 'drizzle-orm';
 import { assertSafeLocalResetUrl, createDatabaseClient } from './index.js';
 import {
@@ -13,6 +18,7 @@ import {
   externalIdentities,
   placementSeasons,
   recruitmentRounds,
+  resumeLinkVersions,
   seasonMemberships,
   studentProfiles,
   userRoleAssignments,
@@ -233,6 +239,34 @@ export async function seedDemoData(options: SeedOptions): Promise<SeedResult> {
             ),
           );
         if (!membership) throw new Error(`Missing membership for ${st.code}`);
+
+        // PM-06: Ensure every seeded non-null current_resume_url has an initial
+        // append-only resume_link_versions row created inside the same transaction.
+        // Never overwrites existing history or manually updated links.
+        if (membership.currentResumeUrl) {
+          const existingResumeVers = await tx
+            .select({ id: resumeLinkVersions.id })
+            .from(resumeLinkVersions)
+            .where(eq(resumeLinkVersions.seasonMembershipId, membership.id))
+            .limit(1);
+          if (existingResumeVers.length === 0) {
+            const classification = classifyResumeLink(membership.currentResumeUrl);
+            await tx
+              .insert(resumeLinkVersions)
+              .values({
+                seasonId: season.id,
+                seasonMembershipId: membership.id,
+                versionNumber: 1,
+                resumeUrl: membership.currentResumeUrl,
+                linkType: classification.linkType,
+                displayLabel: null,
+                changeSource: 'SEED_BACKFILL',
+                changedByUserId: u.id,
+                createdAt: membership.registeredAt ?? effectiveAt,
+              })
+              .onConflictDoNothing();
+          }
+        }
 
         await tx
           .insert(studentProfiles)

@@ -2,7 +2,6 @@ import {
   Body,
   Controller,
   Get,
-  Header,
   HttpCode,
   HttpStatus,
   Param,
@@ -23,25 +22,21 @@ import {
 } from '../auth/decorators.js';
 import { RegistrationsService } from './registrations.service.js';
 
+/**
+ * Private cache-control headers (`private, no-store, max-age=0`, `Vary: ..., Cookie`)
+ * are enforced centrally via `registerPrivateCachePolicy` (`PM-02`).
+ */
 @Controller('registrations')
 export class RegistrationsController {
   constructor(private readonly registrationsService: RegistrationsService) {}
 
   @RequirePermission('registration.read')
-  @Header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
-  @Header('Pragma', 'no-cache')
-  @Header('Expires', '0')
-  @Header('Vary', 'Cookie')
   @Get('seasons')
   listSeasons(@CurrentAuth() auth: RequestAuthContext): Promise<StudentSeasonSummary[]> {
     return this.registrationsService.listStudentSeasons(auth);
   }
 
   @RequirePermission('registration.read')
-  @Header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
-  @Header('Pragma', 'no-cache')
-  @Header('Expires', '0')
-  @Header('Vary', 'Cookie')
   @Get('seasons/:seasonId')
   getSeasonRegistration(
     @CurrentAuth() auth: RequestAuthContext,
@@ -56,10 +51,6 @@ export class RegistrationsController {
   }
 
   @RequirePermission('registration.draft_save')
-  @Header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
-  @Header('Pragma', 'no-cache')
-  @Header('Expires', '0')
-  @Header('Vary', 'Cookie')
   @Put('seasons/:seasonId/draft')
   @HttpCode(HttpStatus.OK)
   saveDraft(
@@ -77,10 +68,6 @@ export class RegistrationsController {
   }
 
   @RequirePermission('registration.submit')
-  @Header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
-  @Header('Pragma', 'no-cache')
-  @Header('Expires', '0')
-  @Header('Vary', 'Cookie')
   @Post('seasons/:seasonId/submit')
   @HttpCode(HttpStatus.OK)
   submitRegistration(

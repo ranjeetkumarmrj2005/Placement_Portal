@@ -294,9 +294,9 @@ Build registration with draft recovery, clear field labels, validation, a review
 
 #### 4.3 — Review the student record
 
-Build the student's read-only academic and offer view, a focused correction request, an authorized review queue, and a bulk verified academic record update flow with preview, validation, authorization, audit history and identification of affected drives. Record reason, reviewer, time and restricted change history. Use the agreed writeback process for externally owned values.
+Build the student's read-only academic and offer view, a focused individual correction request, and an authorized review queue (recording reason, reviewer, time, restricted change history, and official register writeback reconciliation for externally owned values). Bulk verified academic register synchronization is **explicitly deferred to Task `5.2`** (keeping the 40-task roadmap denominator unchanged; see `5.2` below).
 
-**Acceptance check** — Editing restricted fields through a direct request fails. An approved correction is traceable and does not silently change a submitted application.
+**Acceptance check** — Editing restricted fields through a direct request fails. An approved individual correction is traceable, reconciles monotonically with the official register (with audited stale-resolution recovery), and does not silently change a submitted application or registration receipt.
 
 #### 4.4 — Manage resume links
 
@@ -316,11 +316,14 @@ Implement `Drive` vs. `DriveRole` separation (supporting multiple applications p
 
 **Acceptance check** — A role cannot publish without required data. Editing a published deadline preserves history and invalidates obsolete reminders. Cancelling a drive or role notifies affected students, cancels pending reminders and preserves history.
 
-#### 5.2 — Import and review eligibility
+#### 5.2 — Import and review eligibility (and deferred bulk verified academic register sync)
 
-Build a staging preview for the agreed Excel format with hardened inbound parsing (malformed-file rejection, file size limits, roll numbers preserved as text, duplicate detection, incorrect data-type detection, season, role, source freshness and unauthorized data checks). Show row-specific errors, changes since the last list and an approved roster version. Importing never sends messages.
+This task keeps **two distinct import workflows** separate (preserving the `40`-task roadmap denominator):
 
-**Acceptance check** — An invalid upload can be corrected without changing the active roster. Repeating the same valid upload creates no duplicate invitations.
+1. **Eligibility roster imports & PlaceD handoff (`EligibilityHandoffRun` v1/v2):** Build a staging preview for the agreed Excel format with hardened inbound parsing (malformed-file rejection, file size limits, roll numbers preserved as text, duplicate detection, incorrect data-type detection, season, role, source freshness and unauthorized data checks). Show row-specific errors, changes since the last list and an approved roster version. Importing never sends messages. Enforce composite `(season_id, drive_role_id, source_handoff_run_id)` provenance integrity (`PM-05`), and verify handoff-run approval status, source freshness, season/drive/role scope, and conflict-of-interest checks **inside the same transaction** that creates and finalizes `roster_revisions` and `roster_revision_members`.
+2. **Bulk verified academic register synchronization *(deferred from `4.3` — `[PENDING]` owner scope confirmation if separating into a standalone sub-task)*:** Provide a staged preview/confirm flow for bulk updates from the authoritative academic register (distinct from eligibility rosters and PlaceD rules evaluation), retaining all required safeguards: import preview and validation, field-authority enforcement, conflict detection against open/`APPROVED_PENDING_REGISTER_SYNC` individual corrections, self-impact protections (quarantining actor-owned rows for independent review), affected-drive identification, preservation of immutable registration receipts and application snapshots, official register revision reconciliation, and append-only auditability.
+
+**Acceptance check** — (Eligibility import) An invalid upload or mismatched role/drive/season handoff run cannot change the active roster; approval, freshness, and scope checks execute atomically inside the revision transaction; repeating the same valid upload creates no duplicate invitations. (Bulk academic sync) Self-affected rows cannot auto-commit; rows conflicting with pending individual corrections or stale register revisions are surfaced for explicit resolution rather than silently overwritten; affected active drives are identified and historical records remain intact.
 
 #### 5.3 — Resolve eligibility requests
 
@@ -678,7 +681,7 @@ The detailed task rows below are authoritative for project progress. Update the 
 |---|---|---|---|
 | `4.1` | Enforce access | COMPLETED | Accepted 19 Dec 2026 (`17/40`, `42.5%`). Deny-by-default `AccessGuard`, `AuthorizationService`, `SessionService` (atomic token rotation + `409 SESSION_ROTATED` race guard, `__Host-`/`Secure` cookies, HMAC CSRF + `Origin`/`Referer`), triple-locked dev auth, claim-shape-only OIDC helpers (`Q09` open), `.private-sourcemaps/` + `verify:artifacts`, fail-closed `test:security` in CI, [docs/ACCESS_CONTROL.md](docs/ACCESS_CONTROL.md), permanent LPA/`INR/month` utility ([compensation.ts](apps/web/src/lib/compensation.ts)), zero-shift Login help popover (`t41_*.png`). `27/27` unit, `9/9` DB integration, `6/6` HTTP security, `0` prod vulns. |
 | `4.2` | Register for a season | COMPLETED | Accepted 19 Dec 2026 (`18/40`, `45.0%`). Migrations `0006`–`0007` (unique receipt, `(season_id, key)` idempotency, immutable `registration_receipt_snapshot` with `permanentAddressProvided` bool, `guard_season_membership_registration()` `55000` trigger), `RegistrationsModule` (`no-store`/`Vary: Cookie`, server-side ack, provisional `VERIFIED_ACTIVE`/`PENDING_VERIFY` gate pending `Q03`/`Q12`), `StudentRegistrationPage` + clean print receipt (`t42r_*.png`). `32/32` unit/RTL, `9/9` PG 18 integration, `10/10` HTTP security, `verify:artifacts` pass. |
-| `4.3` | Review the student record | COMPLETED | Accepted 20 Dec 2026 (`19/40`, `47.5%`). Migrations `0008`–`0009` (`uq_academic_correction_active_field`, forward-only/anti-self trigger), `RecordsModule` (binding/status/`payloadDelta`/`expectedRegisterRev`/semester-drift checks), `StudentRecordsPage`, `AdminCorrectionsPage`, adaptive `PortalShell`, live `placemd_dev` local-review readiness (`seed-local-review-demo.ts`), and 5 `desktop/local-review/` screenshots. `Q02`/`Q03` & bulk Excel sync (`5.2`) remain open. |
+| `4.3` | Review the student record | COMPLETED | Accepted 20 Dec 2026 (`19/40`, `47.5%`). Individual academic/contact corrections implemented (`0008`–`0009` + midpoint audit `0011`–`0012` stale recovery, scale fidelity, contact revision sync). Bulk verified academic register sync is **explicitly deferred to `5.2`** (distinct from eligibility roster imports); `Q02`/`Q03` remain open. |
 | `4.4` | Manage resume links | COMPLETED | Accepted 20 Dec 2026 (Stage `4` closed `4/4`; overall `20/40`, `50.0%`). Migration `0010` (`app.resume_link_versions`, `35`th domain table, append-only `prevent_mutation()`), [resumes.ts](packages/contracts/src/resumes.ts) (`validateSafeHttpsResumeUrl()`, honest link classification, unsaved `previewAdvisory`), `ResumesModule` (`GET/PUT /api/resumes/seasons/:seasonId/me`, `no-store`/`Vary: Cookie`, zero server-side URL fetch, optimistic `expectedVersion`, `SAVEPOINT` idempotency, redacted audit), `RegistrationsService` version sync, [StudentResumesPage](apps/web/src/pages/student-resumes-page.tsx) & unified [student-nav.ts](apps/web/src/components/layout/student-nav.ts) (`App Version`/`App v1`, `Backfilled Record`/`Backfill date`, `Current link recorded:`, unsaved preview wording, deduplicated inline error), `43/43` unit/RTL, `9/9` PG 18 integration (prior baseline; schema unchanged during final polish), `18/18` HTTP security (`4/4` files incl. cross-endpoint draft/submit concurrency & clear-after-reg receipt/snapshot checks), `verify:artifacts` pass, 12 anonymized screenshots in `screenshots/stage-04/task-4.4/`. `Q14`/`Q16` remain open; Stage `5` not started. |
 
 ### Stage 5 — Drive setup and invitations
@@ -686,7 +689,7 @@ The detailed task rows below are authoritative for project progress. Update the 
 | Task | Deliverable | Status | Evidence or blocker |
 |---|---|---|---|
 | `5.1` | Prepare a drive | NOT STARTED | — |
-| `5.2` | Import and review eligibility | NOT STARTED | — |
+| `5.2` | Import and review eligibility | NOT STARTED | Covers eligibility roster imports/PlaceD handoff (incl. `PM-05` transactional approval/freshness/scope checks) **and** deferred bulk verified academic register sync (`PM-14`). |
 | `5.3` | Resolve eligibility requests | NOT STARTED | — |
 | `5.4` | Publish targeted invitations | NOT STARTED | — |
 
@@ -742,11 +745,11 @@ The detailed task rows below are authoritative for project progress. Update the 
 | Handover item | Current record |
 |---|---|
 | Last accepted work | **4.4 — Manage resume links** & **Stage 4 — Identity and records** (`COMPLETED`, Accepted 20 Dec 2026) |
-| Active work | **None — midpoint checkpoint (`20/40`, `50.0%`, `5/10` stages completed)** |
-| Next assignment | **5.1 — Prepare a drive** (do not start until independent audit & explicit owner approval) |
-| Expected output | Private GitHub checkpoint preparation (`Placement_Portal.git`) and independent technical audit prior to Stage `5`. |
-| Stop point | Hold at midpoint checkpoint (`20/40`, `50.0%`). Do not initialize Git, commit, push, or start Stage `5` without explicit approval. |
-| Evidence needed | Explicit owner approval for Git repository setup / push and Stage `5` start (`Q01–Q19`, `U-01`–`U-04`, `8.2` AT/contrast audit, and `GHSA-67mh-4wv8-2f99` remain tracked). |
+| Active work | **None — midpoint remediation checkpoint (`20/40`, `50.0%`, `5/10` stages completed; all `15/15` audit findings accepted by owner, independent re-audit pending)** |
+| Next assignment | **5.1 — Prepare a drive** (do not start until independent technical re-audit & explicit owner approval) |
+| Expected output | Local remediation checkpoint `v0.4.1-midpoint-remediated` on `main` (preserving `v0.4-midpoint-audit` at `57a1c7f`), followed by independent technical re-audit prior to Stage `5`. |
+| Stop point | Hold at remediation checkpoint (`20/40`, `50.0%`). Do not configure remotes, push, or start Stage `5` without explicit approval. |
+| Evidence needed | Independent technical re-audit report and explicit owner approval before Stage `5` (`Q01–Q19`, `U-01`–`U-04`, `8.2` AT/contrast audit, and `GHSA-67mh-4wv8-2f99` remain tracked). |
 
 ### Progress history
 
@@ -810,6 +813,7 @@ The detailed task rows below are authoritative for project progress. Update the 
 | 20 Dec 2026 | `4.3` | `COMPLETED` | Accepted by Ranjeet on 20 Dec 2026 following final `placemd_dev` local-review screenshots (`19/40`, `47.5%`). |
 | 20 Dec 2026 | `4.4` | `READY FOR REVIEW` (Final Checks) | Completed 4-point final review polish without altering immutable `placemd_dev` history: separated `App Version` (`App v1`) from profile resume version numbers, added `Backfilled Record` / `Backfill date` & `Current link recorded:`, switched unsaved preview copy to `previewAdvisory` (`not saved yet`), updated future fresh seeds in `seed-local-review-demo.ts` to use `clock_timestamp()` & S01 `v1` URL, tightened clear-after-registration/clear-with-app-snapshot assertions, and added cross-endpoint draft/submit concurrency test (`resumes-http.integration.test.ts`). Verified: `build`/`typecheck`/`lint`/`verify:artifacts` pass, `43/43` unit/RTL, `18/18` HTTP security (`4/4` files), `0` console errors across 4 refreshed screenshots (`desktop`/`tablet`). Held at `READY FOR REVIEW` (`19/40`, `47.5%`); Stage `5` not started. |
 | 20 Dec 2026 | `4.4` / Stage 4 | `COMPLETED` | Accepted by Ranjeet on 20 Dec 2026; Stage `4` closed (`4/4`, overall `20/40`, `50.0%`, `5/10` stages completed). Paused at midpoint checkpoint for private GitHub checkpoint & independent technical audit before Stage `5`. |
+| 21 Dec 2026 | Midpoint Audit Batches 1–3 | `ACCEPTED` *(re-audit pending)* | All `15/15` confirmed audit findings (`PM-01`–`PM-15`, incl. empirically confirmed `PM-07`) implemented and owner-accepted across Batches 1–3 ([docs/MIDPOINT_AUDIT_REMEDIATION.md](docs/MIDPOINT_AUDIT_REMEDIATION.md)); migrations `0011`–`0013` applied (`placemd_dev` forward-upgraded cleanly); `56/56` unit/RTL, `11/11` PG 18 integration, `24/24` HTTP security/concurrency, and clean-checkout verification passed. Prepared for local checkpoint tag `v0.4.1-midpoint-remediated`; roadmap remains `20/40` (`50.0%`), Stage `5` unstarted, `Q01–Q19` pending, independent re-audit pending. |
 
 Append a short entry whenever progress changes. When resuming, reconcile any disagreement between this file and the workspace with the project owner. Never invent a completion date, test result, commit, participant observation or approval.
 

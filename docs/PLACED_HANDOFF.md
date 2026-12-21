@@ -1,6 +1,6 @@
 # NIT Delhi Placement Portal — Field Ownership & PlaceD Handoff Dictionary
 
-> **Document status:** Tasks `1.1`, `1.2` & `1.3` (`COMPLETED`) · Task `1.4` (`READY FOR REVIEW`) · 18 December 2026  
+> **Document status:** Tasks `1.1`–`1.4` handoff specification (authoritative task completion status tracked in [MASTER_DEVELOPMENT_PLAN.md](../MASTER_DEVELOPMENT_PLAN.md)) · 18 December 2026  
 > **Authoritative tracker:** [MASTER_DEVELOPMENT_PLAN.md](../MASTER_DEVELOPMENT_PLAN.md)  
 > **Related specs:** [docs/WORKFLOWS.md](WORKFLOWS.md) · [docs/DEMO_CASES.md](DEMO_CASES.md)  
 > **Data policy:** Provisional field dictionary, eligibility import contract, revalidation design, and PlaceD integration boundary built solely from sanitized verified workbook headers and synthetic examples (`@demo.invalid`, `https://demo.invalid/...`). No database schema, technology stack choice, application code, or real student records appear here.

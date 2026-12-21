@@ -26,8 +26,82 @@ export const CorrectionStatusSchema = z.enum([
   'APPROVED_PENDING_REGISTER_SYNC',
   'RECONCILED_WITH_REGISTER',
   'REJECTED',
+  'SUPERSEDED_STALE',
 ]);
 export type CorrectionStatus = z.infer<typeof CorrectionStatusSchema>;
+
+export const SCORE_CORRECTION_FIELDS: ReadonlySet<CorrectionFieldName> = new Set([
+  'tenth_score',
+  'twelfth_score',
+  'ug_cgpa',
+  'semester_cgpa',
+]);
+
+export const CONTACT_CORRECTION_FIELDS: ReadonlySet<CorrectionFieldName> = new Set([
+  'personal_email',
+  'contact_number',
+]);
+
+export function isScoreCorrectionField(fieldName: CorrectionFieldName): boolean {
+  return SCORE_CORRECTION_FIELDS.has(fieldName);
+}
+
+export function isContactCorrectionField(fieldName: CorrectionFieldName): boolean {
+  return CONTACT_CORRECTION_FIELDS.has(fieldName);
+}
+
+/**
+ * Formats an academic value strictly using its own authoritative scale.
+ * Never infers a missing historical scale from a requested scale (`PM-09`).
+ * Never applies conversion formulas without approved institutional policy.
+ */
+export function formatAcademicFieldValue(
+  fieldName: CorrectionFieldName,
+  value: string | null | undefined,
+  scale: 'PERCENTAGE' | 'CGPA_10' | 'CGPA_4' | null | undefined,
+): string {
+  if (value === null || value === undefined || value === '') return 'Not recorded';
+  if (fieldName === 'has_active_backlog') return value === 'true' ? 'Yes' : 'No';
+  if (fieldName === 'semester_cgpa') {
+    return `${value} / 10`;
+  }
+  if (fieldName === 'tenth_score' || fieldName === 'twelfth_score' || fieldName === 'ug_cgpa') {
+    if (scale === 'PERCENTAGE') return `${value}%`;
+    if (scale === 'CGPA_10') return `${value} / 10`;
+    if (scale === 'CGPA_4') return `${value} / 4`;
+    return `${value} (scale unknown)`;
+  }
+  return value;
+}
+
+/**
+ * Compares both value AND scale when checking whether a correction request is a no-op (`PM-09`).
+ * - `3.50 / 10` vs `3.50 / 4` -> CHANGED (`false`)
+ * - `85.00%` vs `8.50 / 10` -> CHANGED (`false`)
+ * - `85.00%` vs `85.00%` -> UNCHANGED (`true`)
+ * - Unknown historical scale (`null`) on a score field -> NOT treated as unchanged (`false`)
+ */
+export function isUnchangedCorrectionValue(params: {
+  fieldName: CorrectionFieldName;
+  currentValue: string | null;
+  currentScale: 'PERCENTAGE' | 'CGPA_10' | 'CGPA_4' | null;
+  proposedValue: string;
+  proposedScale: 'PERCENTAGE' | 'CGPA_10' | 'CGPA_4' | null;
+}): boolean {
+  const { fieldName, currentValue, currentScale, proposedValue, proposedScale } = params;
+  if (currentValue === null) return false;
+  if (isScoreCorrectionField(fieldName)) {
+    if (!currentScale || !proposedScale) return false;
+    if (currentScale !== proposedScale) return false;
+    const curNum = Number(currentValue);
+    const propNum = Number(proposedValue);
+    if (Number.isFinite(curNum) && Number.isFinite(propNum)) {
+      return curNum.toFixed(2) === propNum.toFixed(2);
+    }
+    return currentValue === proposedValue;
+  }
+  return currentValue === proposedValue;
+}
 
 export const WritebackStatusSchema = z.enum([
   'PENDING_WRITEBACK',
@@ -361,6 +435,22 @@ export const AcknowledgeWritebackSchema = z
   .strict();
 export type AcknowledgeWriteback = z.infer<typeof AcknowledgeWritebackSchema>;
 
+export const ResolveStaleCorrectionSchema = z
+  .object({
+    expectedVersion: z.number().int().min(1),
+    action: z.enum(['CLOSE_STALE', 'REISSUE_PENDING_APPROVAL']),
+    resolutionReason: z
+      .string({ error: 'Provide a clear reason for closing or reissuing this stale update.' })
+      .trim()
+      .min(10, 'Provide a clear reason (at least 10 characters).')
+      .max(1000, 'Reason must be 1,000 characters or fewer.'),
+    confirmReviewedFreshValues: z.literal(true, {
+      error: 'Confirm that you have compared the fresh recorded, current, and requested values.',
+    }),
+  })
+  .strict();
+export type ResolveStaleCorrection = z.infer<typeof ResolveStaleCorrectionSchema>;
+
 export function canonicalizeCorrectionPayload(input: {
   seasonId: string;
   userId: string;
@@ -405,7 +495,9 @@ export const CorrectionRequestItemSchema = z.object({
   semesterNumber: z.number().int().nullable(),
   scoreScale: ScoreScaleSchema.nullable(),
   sourceRegisterRevision: z.number().int().nonnegative(),
+  sourceContactRevision: z.number().int().nonnegative().nullable(),
   currentValueSnapshot: z.string().nullable(),
+  currentValueScaleSnapshot: ScoreScaleSchema.nullable(),
   proposedValue: z.string(),
   reason: z.string(),
   evidenceRef: z.string().nullable(),
@@ -413,6 +505,11 @@ export const CorrectionRequestItemSchema = z.object({
   reviewedByLabel: z.string().nullable(),
   reviewReason: z.string().nullable(),
   reviewedAt: z.iso.datetime().nullable(),
+  supersededByLabel: z.string().nullable(),
+  supersededReason: z.string().nullable(),
+  supersededAt: z.iso.datetime().nullable(),
+  supersededByCorrectionId: z.uuid().nullable(),
+  supersededByCorrectionStatus: CorrectionStatusSchema.nullable().optional(),
   writebackIdempotencyKey: z.string().nullable(),
   writebackStatus: WritebackStatusSchema.nullable(),
   ackId: z.string().nullable(),
@@ -489,8 +586,12 @@ export const ReviewerCorrectionItemSchema = CorrectionRequestItemSchema.extend({
   programmeType: ProgrammeTypeSchema,
   programmeBranch: z.string(),
   currentLiveValue: z.string().nullable(),
+  currentLiveScoreScale: ScoreScaleSchema.nullable(),
   currentRegisterRevision: z.number().int().nonnegative(),
+  currentContactRevision: z.number().int().nonnegative(),
   isStaleSource: z.boolean(),
+  isWritebackStale: z.boolean(),
+  staleReason: z.string().nullable(),
   impactedDrives: z.array(ReviewerImpactedDriveSchema),
 });
 export type ReviewerCorrectionItem = z.infer<typeof ReviewerCorrectionItemSchema>;

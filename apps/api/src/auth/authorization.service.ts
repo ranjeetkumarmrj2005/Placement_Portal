@@ -22,6 +22,7 @@ import {
 import { DB_CLIENT_TOKEN } from '../tokens.js';
 import type { RequestAuthContext } from './decorators.js';
 import { AccessError } from './errors.js';
+import { runWithDenialAudit, DenialWithAuditError, writeDenialAuditSafely } from './denial-audit.js';
 
 /**
  * Centralized role-to-permission matrix enforced against `activeRoleContext` ONLY
@@ -99,7 +100,7 @@ export class AuthorizationService {
     requestId?: string;
   }): Promise<void> {
     if (!this.dbClient) return;
-    await this.dbClient.db.insert(auditEvents).values({
+    await writeDenialAuditSafely(this.dbClient.db, {
       seasonId: params.seasonId ?? null,
       actorUserId: params.actor.userId,
       actingRoleContext: params.actor.activeRoleContext,
@@ -507,6 +508,15 @@ export class AuthorizationService {
     if (!drive) {
       // Do not leak whether arbitrary UUIDs exist to Coordinators
       if (actor.activeRoleContext === 'COORDINATOR') {
+        await this.logDenial({
+          actor,
+          driveId: null,
+          entityType: 'drive',
+          entityId: driveId,
+          action: 'UNASSIGNED_DRIVE_DENIED',
+          reason: 'Coordinator requested inaccessible or unknown drive identifier.',
+          requestId,
+        });
         throw new AccessError(
           HttpStatus.FORBIDDEN,
           'UNASSIGNED_DRIVE_FORBIDDEN',
@@ -653,40 +663,44 @@ export class AuthorizationService {
       );
     }
 
-    return db.transaction(async (tx) => {
-      const [grant] = await tx
-        .select()
-        .from(userRoleAssignments)
-        .where(eq(userRoleAssignments.id, assignmentId))
-        .limit(1);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        const [grant] = await tx
+          .select()
+          .from(userRoleAssignments)
+          .where(eq(userRoleAssignments.id, assignmentId))
+          .for('update')
+          .limit(1);
 
-      if (!grant) {
-        throw new AccessError(
-          HttpStatus.NOT_FOUND,
-          'ROLE_ASSIGNMENT_NOT_FOUND',
-          'Role assignment was not found.',
-        );
-      }
+        if (!grant) {
+          throw new AccessError(
+            HttpStatus.NOT_FOUND,
+            'ROLE_ASSIGNMENT_NOT_FOUND',
+            'Role assignment was not found.',
+          );
+        }
 
-      // Block self-revocation / self-modification of own governance grant
-      if (grant.userId === actor.userId) {
-        await tx.insert(auditEvents).values({
-          seasonId: grant.seasonId,
-          actorUserId: actor.userId,
-          actingRoleContext: 'ADMIN',
-          targetStudentUserId: grant.userId,
-          entityType: 'user_role_assignment',
-          entityId: grant.id,
-          action: 'SELF_ACTION_DENIED',
-          reason: 'Administrator attempted to revoke own role assignment.',
-          requestId,
-        });
-        throw new AccessError(
-          HttpStatus.FORBIDDEN,
-          'SELF_ACTION_FORBIDDEN',
-          'You cannot revoke your own role assignment.',
-        );
-      }
+        // Block self-revocation / self-modification of own governance grant
+        if (grant.userId === actor.userId) {
+          throw new DenialWithAuditError(
+            new AccessError(
+              HttpStatus.FORBIDDEN,
+              'SELF_ACTION_FORBIDDEN',
+              'You cannot revoke your own role assignment.',
+            ),
+            {
+              seasonId: grant.seasonId,
+              actorUserId: actor.userId,
+              actingRoleContext: 'ADMIN',
+              targetStudentUserId: grant.userId,
+              entityType: 'user_role_assignment',
+              entityId: grant.id,
+              action: 'SELF_ACTION_DENIED',
+              reason: 'Administrator attempted to revoke own role assignment.',
+              requestId,
+            },
+          );
+        }
 
       if (!grant.revokedAt) {
         await tx
@@ -726,11 +740,12 @@ export class AuthorizationService {
         requestId,
       });
 
-      return {
-        revokedAssignmentId: grant.id,
-        revokedSessionsCount: revokedSessions.length,
-      };
-    });
+        return {
+          revokedAssignmentId: grant.id,
+          revokedSessionsCount: revokedSessions.length,
+        };
+      }),
+    );
   }
 
   async listRecentAuditEvents(

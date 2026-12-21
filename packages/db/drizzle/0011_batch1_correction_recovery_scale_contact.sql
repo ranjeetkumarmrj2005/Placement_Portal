@@ -1,0 +1,14 @@
+ALTER TYPE "app"."academic_correction_status" ADD VALUE 'SUPERSEDED_STALE';--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD COLUMN "source_contact_revision" integer;--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD COLUMN "current_value_scale_snapshot" "app"."score_scale";--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD COLUMN "superseded_by_user_id" uuid;--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD COLUMN "superseded_reason" text;--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD COLUMN "superseded_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD COLUMN "superseded_by_correction_id" uuid;--> statement-breakpoint
+ALTER TABLE "app"."student_profiles" ADD COLUMN "contact_revision" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD CONSTRAINT "academic_correction_requests_superseded_by_user_id_users_id_fk" FOREIGN KEY ("superseded_by_user_id") REFERENCES "app"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD CONSTRAINT "fk_academic_corrections_superseded_by" FOREIGN KEY ("superseded_by_correction_id") REFERENCES "app"."academic_correction_requests"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD CONSTRAINT "chk_academic_correction_no_self_supersede" CHECK ("app"."academic_correction_requests"."superseded_by_user_id" IS NULL OR "app"."academic_correction_requests"."superseded_by_user_id" <> "app"."academic_correction_requests"."requested_by_user_id");--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD CONSTRAINT "chk_academic_correction_superseded_complete" CHECK ("app"."academic_correction_requests"."status"::text <> 'SUPERSEDED_STALE' OR ("app"."academic_correction_requests"."superseded_by_user_id" IS NOT NULL AND "app"."academic_correction_requests"."superseded_at" IS NOT NULL AND char_length(btrim(coalesce("app"."academic_correction_requests"."superseded_reason", ''))) > 0));--> statement-breakpoint
+ALTER TABLE "app"."academic_correction_requests" ADD CONSTRAINT "chk_academic_correction_source_contact_rev_nonneg" CHECK ("app"."academic_correction_requests"."source_contact_revision" IS NULL OR "app"."academic_correction_requests"."source_contact_revision" >= 0);--> statement-breakpoint
+ALTER TABLE "app"."student_profiles" ADD CONSTRAINT "chk_student_profiles_contact_rev_nonneg" CHECK ("app"."student_profiles"."contact_revision" >= 0);

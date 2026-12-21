@@ -1,5 +1,8 @@
 import {
   CORRECTION_FIELD_META,
+  formatAcademicFieldValue,
+  isContactCorrectionField,
+  isScoreCorrectionField,
   type ReviewerCorrectionItem,
   type SessionResponse,
 } from '@placemd/contracts';
@@ -11,6 +14,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSignOut } from '../components/auth/use-sign-out.js';
 import { PortalShell, type NavItem } from '../components/layout/portal-shell.js';
 import { Badge } from '../components/ui/badge.js';
 import { Button } from '../components/ui/button.js';
@@ -54,24 +58,17 @@ function formatIst(iso: string | null): string {
   }
 }
 
-function formatVal(item: ReviewerCorrectionItem, val: string | null): string {
-  if (val === null || val === '') return 'Not recorded';
-  if (item.fieldName === 'has_active_backlog') return val === 'true' ? 'Yes' : 'No';
-  if (
-    item.fieldName === 'tenth_score' ||
-    item.fieldName === 'twelfth_score' ||
-    item.fieldName === 'ug_cgpa'
-  ) {
-    if (item.scoreScale === 'PERCENTAGE') return `${val}%`;
-    if (item.scoreScale === 'CGPA_10') return `${val} / 10`;
-    if (item.scoreScale === 'CGPA_4') return `${val} / 4`;
-  }
-  return val;
+function formatVal(
+  item: ReviewerCorrectionItem,
+  val: string | null,
+  scale: ReviewerCorrectionItem['scoreScale'],
+): string {
+  return formatAcademicFieldValue(item.fieldName, val, scale);
 }
 
 function statusBadge(status: ReviewerCorrectionItem['status']): {
   label: string;
-  tone: 'info' | 'warning' | 'success' | 'danger';
+  tone: 'info' | 'warning' | 'success' | 'danger' | 'neutral';
 } {
   switch (status) {
     case 'SUBMITTED':
@@ -82,6 +79,8 @@ function statusBadge(status: ReviewerCorrectionItem['status']): {
       return { label: 'Updated in Register', tone: 'success' };
     case 'REJECTED':
       return { label: 'Rejected', tone: 'danger' };
+    case 'SUPERSEDED_STALE':
+      return { label: 'Closed (Stale)', tone: 'neutral' };
   }
 }
 
@@ -115,6 +114,13 @@ export function AdminCorrectionsPage() {
   // Register writeback acknowledgement form
   const [ackId, setAckId] = useState('');
   const [ackRev, setAckRev] = useState('');
+
+  // Stale pending writeback recovery form (PM-08)
+  const [staleAction, setStaleAction] = useState<'CLOSE_STALE' | 'REISSUE_PENDING_APPROVAL'>(
+    'REISSUE_PENDING_APPROVAL',
+  );
+  const [staleReason, setStaleReason] = useState('');
+  const [confirmStaleReview, setConfirmStaleReview] = useState(false);
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -196,6 +202,7 @@ export function AdminCorrectionsPage() {
       RECONCILED_WITH_REGISTER: items.filter((i) => i.status === 'RECONCILED_WITH_REGISTER')
         .length,
       REJECTED: items.filter((i) => i.status === 'REJECTED').length,
+      SUPERSEDED_STALE: items.filter((i) => i.status === 'SUPERSEDED_STALE').length,
     }),
     [items],
   );
@@ -226,6 +233,9 @@ export function AdminCorrectionsPage() {
     setConfirmDecision(false);
     setAckId('');
     setAckRev(String(item.currentRegisterRevision + 1));
+    setStaleAction('REISSUE_PENDING_APPROVAL');
+    setStaleReason('');
+    setConfirmStaleReview(false);
     setActionError(null);
   }
 
@@ -322,6 +332,64 @@ export function AdminCorrectionsPage() {
     }
   }
 
+  async function submitStaleResolution() {
+    if (!session || !selected || busy) return;
+    if (staleReason.trim().length < 10) {
+      setActionError('Provide a clear resolution reason (at least 10 characters).');
+      return;
+    }
+    if (!confirmStaleReview) {
+      setActionError(
+        'Confirm that you compared the fresh recorded, current official, and requested values.',
+      );
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      const res = await portalApi.resolveStaleCorrection(
+        selected.id,
+        {
+          expectedVersion: selected.version,
+          action: staleAction,
+          resolutionReason: staleReason.trim(),
+          confirmReviewedFreshValues: true,
+        },
+        session.csrfToken,
+      );
+      setSelected(null);
+      setBanner({
+        tone: 'info',
+        title:
+          res.replacementItem !== null
+            ? 'Stale update closed and reissued for review'
+            : 'Stale pending update closed',
+        message:
+          res.replacementItem !== null
+            ? 'The obsolete pending update is preserved in history. A fresh request bound to the latest official record is now waiting in Pending Review for independent approval or rejection.'
+            : 'The obsolete pending update is preserved in history and the student may submit a fresh correction request if still needed.',
+      });
+      await loadQueue();
+    } catch (err) {
+      setActionError(
+        err instanceof ApiClientError
+          ? err.message
+          : 'Unable to resolve this stale pending update right now.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const { signOutState, startSignOut, retrySignOut } = useSignOut({
+    csrfToken: session?.csrfToken,
+    onSessionCleared: () => {
+      setSession(null);
+      setItems([]);
+      setSelected(null);
+    },
+  });
+
   const isSelfSelected = Boolean(
     selected && session && selected.studentUserId === session.user.id,
   );
@@ -335,13 +403,9 @@ export function AdminCorrectionsPage() {
       navItems={ADMIN_NAV}
       activeNavId="corrections"
       onSelectNav={() => undefined}
-      onSignOut={
-        session
-          ? () => {
-              void portalApi.logout(session.csrfToken).finally(() => window.location.assign('/'));
-            }
-          : undefined
-      }
+      onSignOut={session ? () => void startSignOut() : undefined}
+      signOutState={signOutState}
+      onRetrySignOut={() => void retrySignOut()}
       pageTitle="Academic Record Corrections"
       pageSubtitle="Review student correction requests and confirm updates with the official academic register"
       headerActions={
@@ -375,8 +439,8 @@ export function AdminCorrectionsPage() {
             </AlertBanner>
           ) : null}
 
-          {/* Compact clickable KPI strip (full-width All Requests + balanced 2x2 grid on mobile) */}
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+          {/* Compact clickable KPI strip */}
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
             {(
               [
                 { id: 'ALL', label: 'All Requests', count: counts.ALL },
@@ -392,6 +456,11 @@ export function AdminCorrectionsPage() {
                   count: counts.RECONCILED_WITH_REGISTER,
                 },
                 { id: 'REJECTED', label: 'Rejected', count: counts.REJECTED },
+                {
+                  id: 'SUPERSEDED_STALE',
+                  label: 'Closed (Stale)',
+                  count: counts.SUPERSEDED_STALE,
+                },
               ] as const
             ).map((tile) => {
               const active = statusFilter === tile.id;
@@ -403,7 +472,6 @@ export function AdminCorrectionsPage() {
                   aria-pressed={active}
                   className={cn(
                     'rounded-lg border bg-white px-3.5 py-2.5 text-left transition-colors',
-                    tile.id === 'ALL' && 'col-span-2 flex items-center justify-between sm:col-span-1 sm:block',
                     active
                       ? 'border-civic-admin ring-1 ring-civic-admin/25'
                       : 'border-civic-border-soft hover:border-civic-border',
@@ -412,12 +480,7 @@ export function AdminCorrectionsPage() {
                   <p className="text-[11px] font-bold uppercase tracking-wide text-civic-subtle-text">
                     {tile.label}
                   </p>
-                  <p
-                    className={cn(
-                      'font-bold text-civic-ink tabular-nums',
-                      tile.id === 'ALL' ? 'text-xl sm:mt-0.5' : 'mt-0.5 text-xl',
-                    )}
-                  >
+                  <p className="mt-0.5 text-xl font-bold text-civic-ink tabular-nums">
                     {tile.count}
                   </p>
                 </button>
@@ -486,18 +549,28 @@ export function AdminCorrectionsPage() {
                             </td>
                             <td className="px-4 py-3 tabular-nums">
                               <span className="text-civic-muted">
-                                {formatVal(
-                                  item,
-                                  item.status === 'RECONCILED_WITH_REGISTER'
-                                    ? item.currentValueSnapshot
-                                    : item.currentLiveValue,
-                                )}
+                                {item.status === 'RECONCILED_WITH_REGISTER' ||
+                                item.status === 'SUPERSEDED_STALE'
+                                  ? formatVal(
+                                      item,
+                                      item.currentValueSnapshot,
+                                      item.currentValueScaleSnapshot,
+                                    )
+                                  : formatVal(
+                                      item,
+                                      item.currentLiveValue,
+                                      item.currentLiveScoreScale,
+                                    )}
                               </span>
                               <span className="mx-1.5 text-civic-subtle-text">→</span>
                               <span className="font-bold text-civic-ink">
-                                {formatVal(item, item.proposedValue)}
+                                {formatVal(item, item.proposedValue, item.scoreScale)}
                               </span>
-                              {item.isStaleSource ? (
+                              {item.isWritebackStale ? (
+                                <div className="mt-1">
+                                  <Badge tone="warning">Needs Stale Recovery</Badge>
+                                </div>
+                              ) : item.isStaleSource ? (
                                 <div className="mt-1">
                                   <Badge tone="warning">Record Updated</Badge>
                                 </div>
@@ -522,7 +595,9 @@ export function AdminCorrectionsPage() {
                                 {item.status === 'SUBMITTED'
                                   ? 'Review'
                                   : item.status === 'APPROVED_PENDING_REGISTER_SYNC'
-                                    ? 'Confirm Update'
+                                    ? item.isWritebackStale
+                                      ? 'Resolve Stale'
+                                      : 'Confirm Update'
                                     : 'View'}
                               </Button>
                             </td>
@@ -552,19 +627,27 @@ export function AdminCorrectionsPage() {
                           <strong>{CORRECTION_FIELD_META[item.fieldName]?.label}</strong>
                           {item.semesterNumber ? ` (Sem ${item.semesterNumber})` : ''}:{' '}
                           <span className="text-civic-muted">
-                            {formatVal(
-                              item,
-                              item.status === 'RECONCILED_WITH_REGISTER'
-                                ? item.currentValueSnapshot
-                                : item.currentLiveValue,
-                            )}
+                            {item.status === 'RECONCILED_WITH_REGISTER' ||
+                            item.status === 'SUPERSEDED_STALE'
+                              ? formatVal(
+                                  item,
+                                  item.currentValueSnapshot,
+                                  item.currentValueScaleSnapshot,
+                                )
+                              : formatVal(
+                                  item,
+                                  item.currentLiveValue,
+                                  item.currentLiveScoreScale,
+                                )}
                           </span>{' '}
                           →{' '}
                           <strong className="tabular-nums">
-                            {formatVal(item, item.proposedValue)}
+                            {formatVal(item, item.proposedValue, item.scoreScale)}
                           </strong>
                         </p>
-                        {item.isStaleSource ? (
+                        {item.isWritebackStale ? (
+                          <Badge tone="warning">Needs Stale Recovery</Badge>
+                        ) : item.isStaleSource ? (
                           <Badge tone="warning">Official Record Updated Since Request</Badge>
                         ) : null}
                         <p className="text-xs text-civic-subtle-text">
@@ -586,7 +669,9 @@ export function AdminCorrectionsPage() {
                             {item.status === 'SUBMITTED'
                               ? 'Review'
                               : item.status === 'APPROVED_PENDING_REGISTER_SYNC'
-                                ? 'Confirm Update'
+                                ? item.isWritebackStale
+                                  ? 'Resolve Stale'
+                                  : 'Confirm Update'
                                 : 'View'}
                           </Button>
                         </div>
@@ -630,28 +715,51 @@ export function AdminCorrectionsPage() {
 
                     {selected.isStaleSource ? (
                       <AlertBanner tone="warning" title="Official record updated since request">
-                        This request referenced Revision {selected.sourceRegisterRevision}, but the
-                        current official record is at Revision {selected.currentRegisterRevision}.
-                        Compare carefully before deciding.
+                        {selected.currentRegisterRevision !== selected.sourceRegisterRevision
+                          ? `This request referenced Revision ${selected.sourceRegisterRevision}, but the current official record is at Revision ${selected.currentRegisterRevision}. Compare carefully before deciding.`
+                          : selected.sourceContactRevision !== null &&
+                              selected.currentContactRevision !== null &&
+                              selected.currentContactRevision !== selected.sourceContactRevision
+                            ? `Contact details changed since this request (contact rev ${selected.sourceContactRevision} → ${selected.currentContactRevision}). Compare carefully before deciding.`
+                            : selected.currentValueScaleSnapshot !== null &&
+                                selected.currentLiveScoreScale !== null &&
+                                selected.currentLiveScoreScale !== selected.currentValueScaleSnapshot
+                              ? `The recorded score scale changed since this request (${selected.currentValueScaleSnapshot} → ${selected.currentLiveScoreScale}). Compare carefully before deciding.`
+                              : selected.staleReason ??
+                                'The underlying official record changed since this request was submitted. Compare carefully before deciding.'}
                       </AlertBanner>
                     ) : null}
 
-                    {/* 3-Column Value Comparison */}
+                    {/* 3-Column Value Comparison (each value formatted with its OWN authoritative scale!) */}
                     <div className="grid gap-3 rounded-md border border-civic-border-soft bg-civic-surface-subtle p-3.5 text-sm sm:grid-cols-3">
                       <div>
                         <p className="text-[11px] font-bold uppercase tracking-wide text-civic-subtle-text">
-                          At Request (Rev {selected.sourceRegisterRevision})
+                          {isContactCorrectionField(selected.fieldName) &&
+                          selected.sourceContactRevision !== null
+                            ? `At Request (Contact Rev ${selected.sourceContactRevision} · Reg Rev ${selected.sourceRegisterRevision})`
+                            : `At Request (Academic Reg Rev ${selected.sourceRegisterRevision})`}
                         </p>
                         <p className="mt-1 font-medium text-civic-muted tabular-nums">
-                          {formatVal(selected, selected.currentValueSnapshot)}
+                          {formatVal(
+                            selected,
+                            selected.currentValueSnapshot,
+                            selected.currentValueScaleSnapshot,
+                          )}
                         </p>
                       </div>
                       <div>
                         <p className="text-[11px] font-bold uppercase tracking-wide text-civic-subtle-text">
-                          Current Live (Rev {selected.currentRegisterRevision})
+                          {isContactCorrectionField(selected.fieldName) &&
+                          selected.sourceContactRevision !== null
+                            ? `Current Live (Contact Rev ${selected.currentContactRevision} · Reg Rev ${selected.currentRegisterRevision})`
+                            : `Current Live (Academic Reg Rev ${selected.currentRegisterRevision})`}
                         </p>
                         <p className="mt-1 font-semibold text-civic-ink tabular-nums">
-                          {formatVal(selected, selected.currentLiveValue)}
+                          {formatVal(
+                            selected,
+                            selected.currentLiveValue,
+                            selected.currentLiveScoreScale,
+                          )}
                         </p>
                       </div>
                       <div>
@@ -659,10 +767,19 @@ export function AdminCorrectionsPage() {
                           Requested Value
                         </p>
                         <p className="mt-1 font-bold text-civic-sapphire-dark tabular-nums">
-                          {formatVal(selected, selected.proposedValue)}
+                          {formatVal(selected, selected.proposedValue, selected.scoreScale)}
                         </p>
                       </div>
                     </div>
+
+                    {isScoreCorrectionField(selected.fieldName) &&
+                    selected.currentValueSnapshot !== null &&
+                    selected.currentValueScaleSnapshot === null ? (
+                      <AlertBanner tone="info" title="Original scale not recorded">
+                        This historical request does not contain a recorded original score scale.
+                        The portal does not infer or convert it from the requested scale.
+                      </AlertBanner>
+                    ) : null}
 
                     <div className="space-y-1.5 text-sm">
                       <p>
@@ -796,9 +913,11 @@ export function AdminCorrectionsPage() {
                                     className="mt-0.5"
                                   />
                                   <span>
-                                    I reviewed the newer official value (Rev{' '}
-                                    {selected.currentRegisterRevision}) and still want to queue this
-                                    update for official register confirmation.
+                                    {isContactCorrectionField(selected.fieldName) &&
+                                    selected.sourceContactRevision !== null &&
+                                    selected.currentContactRevision !== selected.sourceContactRevision
+                                      ? `I reviewed the newer contact value (Contact Rev ${selected.currentContactRevision}; Academic Reg Rev ${selected.currentRegisterRevision}) and still want to queue this update for official register confirmation.`
+                                      : `I reviewed the newer official value (Academic Reg Rev ${selected.currentRegisterRevision}) and still want to queue this update for official register confirmation.`}
                                   </span>
                                 </label>
                               ) : null}
@@ -821,62 +940,172 @@ export function AdminCorrectionsPage() {
                       </>
                     ) : null}
 
-                    {/* Register confirmation form for APPROVED_PENDING_REGISTER_SYNC */}
+                    {/* Register confirmation OR Stale Recovery for APPROVED_PENDING_REGISTER_SYNC */}
                     {selected.status === 'APPROVED_PENDING_REGISTER_SYNC' && !isSelfSelected ? (
                       <>
                         <Separator />
-                        <div className="space-y-3 rounded-md border border-status-warning-border bg-status-warning-bg/35 p-3.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <p className="text-xs font-bold uppercase tracking-wide text-status-warning-fg">
-                              Confirm Official Register Update
+                        {selected.isWritebackStale ? (
+                          <div className="space-y-3 rounded-md border border-status-warning-border bg-status-warning-bg/45 p-3.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-xs font-bold uppercase tracking-wide text-status-warning-fg">
+                                Resolve Stale Pending Update
+                              </p>
+                              <Badge tone="warning">Blocked — Record Changed</Badge>
+                            </div>
+                            <p className="text-xs text-civic-ink">
+                              {selected.staleReason ??
+                                'The official record changed after this correction was approved.'}
                             </p>
-                            <Badge tone="warning">Awaiting Update</Badge>
-                          </div>
-                          <p className="break-all font-mono text-[11.5px] text-civic-ink">
-                            Register Reference: {selected.writebackIdempotencyKey}
-                          </p>
-                          <div className="grid gap-3 sm:grid-cols-2">
-                            <FormField
-                              id="wb-ack-id"
-                              label="Register Confirmation ID"
-                              required
+                            <p className="break-all font-mono text-[11px] text-civic-muted">
+                              Original Register Reference: {selected.writebackIdempotencyKey}
+                            </p>
+                            <div
+                              role="group"
+                              aria-label="Stale recovery action"
+                              className="grid gap-2 sm:grid-cols-2"
                             >
-                              <Input
-                                value={ackId}
-                                placeholder="e.g. REG-CONF-2026-041"
-                                onChange={(e) => setAckId(e.target.value)}
+                              <button
+                                type="button"
+                                aria-pressed={staleAction === 'REISSUE_PENDING_APPROVAL'}
+                                onClick={() => setStaleAction('REISSUE_PENDING_APPROVAL')}
+                                className={cn(
+                                  'rounded-md border px-3 py-2 text-left text-xs transition-colors',
+                                  staleAction === 'REISSUE_PENDING_APPROVAL'
+                                    ? 'border-civic-sapphire bg-sky-50/90 ring-1 ring-civic-sapphire/30'
+                                    : 'border-civic-border-soft bg-white hover:border-civic-border',
+                                )}
+                              >
+                                <p className="font-semibold text-civic-ink">
+                                  Close &amp; Reissue for Re-Review
+                                </p>
+                                <p className="mt-0.5 text-[11px] text-civic-muted">
+                                  Marks old update stale and creates a fresh pending request bound
+                                  to Rev {selected.currentRegisterRevision}.
+                                </p>
+                              </button>
+                              <button
+                                type="button"
+                                aria-pressed={staleAction === 'CLOSE_STALE'}
+                                onClick={() => setStaleAction('CLOSE_STALE')}
+                                className={cn(
+                                  'rounded-md border px-3 py-2 text-left text-xs transition-colors',
+                                  staleAction === 'CLOSE_STALE'
+                                    ? 'border-civic-admin bg-slate-100 ring-1 ring-civic-admin/25'
+                                    : 'border-civic-border-soft bg-white hover:border-civic-border',
+                                )}
+                              >
+                                <p className="font-semibold text-civic-ink">Close Stale Update</p>
+                                <p className="mt-0.5 text-[11px] text-civic-muted">
+                                  Closes this obsolete update so the student can submit a new
+                                  request if still needed.
+                                </p>
+                              </button>
+                            </div>
+                            <FormField
+                              id="stale-resolution-reason"
+                              label="Recovery Reason (Audited & Shown to Student)"
+                              required
+                              hint="Explain why the prior pending update is superseded or closed."
+                            >
+                              <Textarea
+                                rows={2}
+                                maxLength={1000}
+                                value={staleReason}
+                                onChange={(e) => setStaleReason(e.target.value)}
+                                placeholder="Another official update advanced the register before confirmation..."
                               />
                             </FormField>
-                            <FormField
-                              id="wb-ack-rev"
-                              label="Updated Register Revision"
-                              required
-                              hint={`Must exceed Rev ${selected.currentRegisterRevision}`}
-                            >
-                              <Input
-                                type="number"
-                                min={selected.currentRegisterRevision + 1}
-                                value={ackRev}
-                                onChange={(e) => setAckRev(e.target.value)}
+                            <label className="flex items-start gap-2.5 text-xs text-civic-ink">
+                              <Checkbox
+                                checked={confirmStaleReview}
+                                onCheckedChange={(c) => setConfirmStaleReview(c === true)}
+                                className="mt-0.5"
                               />
-                            </FormField>
+                              <span>
+                                I compared the fresh recorded, current official, and requested
+                                values. The original approval and register reference remain
+                                preserved in history; reissuing does not auto-approve.
+                              </span>
+                            </label>
                           </div>
-                        </div>
+                        ) : (
+                          <div className="space-y-3 rounded-md border border-status-warning-border bg-status-warning-bg/35 p-3.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-xs font-bold uppercase tracking-wide text-status-warning-fg">
+                                Confirm Official Register Update
+                              </p>
+                              <Badge tone="warning">Awaiting Update</Badge>
+                            </div>
+                            <p className="break-all font-mono text-[11.5px] text-civic-ink">
+                              Register Reference: {selected.writebackIdempotencyKey}
+                            </p>
+                            <div className="grid gap-3 sm:grid-cols-2">
+                              <FormField
+                                id="wb-ack-id"
+                                label="Register Confirmation ID"
+                                required
+                              >
+                                <Input
+                                  value={ackId}
+                                  placeholder="e.g. REG-CONF-2026-041"
+                                  onChange={(e) => setAckId(e.target.value)}
+                                />
+                              </FormField>
+                              <FormField
+                                id="wb-ack-rev"
+                                label="Updated Register Revision"
+                                required
+                                hint={`Must exceed Rev ${selected.currentRegisterRevision}`}
+                              >
+                                <Input
+                                  type="number"
+                                  min={selected.currentRegisterRevision + 1}
+                                  value={ackRev}
+                                  onChange={(e) => setAckRev(e.target.value)}
+                                />
+                              </FormField>
+                            </div>
+                          </div>
+                        )}
                       </>
                     ) : null}
 
                     {/* Terminal summary */}
                     {(selected.status === 'RECONCILED_WITH_REGISTER' ||
-                      selected.status === 'REJECTED') &&
-                    selected.reviewReason ? (
-                      <div className="rounded-md border border-civic-border-soft bg-civic-surface-subtle p-3 text-xs">
-                        <p className="font-semibold text-civic-ink">
-                          Decision by {selected.reviewedByLabel ?? 'Authorized Reviewer'} ·{' '}
-                          {formatIst(selected.reviewedAt)}
-                        </p>
-                        <p className="mt-1 text-civic-ink-secondary">{selected.reviewReason}</p>
+                      selected.status === 'REJECTED' ||
+                      selected.status === 'SUPERSEDED_STALE') &&
+                    (selected.reviewReason || selected.supersededReason) ? (
+                      <div className="space-y-2 rounded-md border border-civic-border-soft bg-civic-surface-subtle p-3 text-xs">
+                        {selected.reviewReason ? (
+                          <div>
+                            <p className="font-semibold text-civic-ink">
+                              Original decision by {selected.reviewedByLabel ?? 'Authorized Reviewer'}{' '}
+                              · {formatIst(selected.reviewedAt)}
+                            </p>
+                            <p className="mt-1 text-civic-ink-secondary">{selected.reviewReason}</p>
+                          </div>
+                        ) : null}
+                        {selected.status === 'SUPERSEDED_STALE' && selected.supersededReason ? (
+                          <div className="border-t border-civic-border-hairline pt-2">
+                            <p className="font-semibold text-civic-ink">
+                              Closed as stale by{' '}
+                              {selected.supersededByLabel ?? 'Authorized Reviewer'} ·{' '}
+                              {formatIst(selected.supersededAt)}
+                            </p>
+                            <p className="mt-1 text-civic-ink-secondary">
+                              {selected.supersededReason}
+                            </p>
+                            {selected.supersededByCorrectionId &&
+                            selected.supersededByCorrectionStatus ? (
+                              <p className="mt-1 text-[11.5px] font-medium text-civic-ink">
+                                Replacement request status:{' '}
+                                {statusBadge(selected.supersededByCorrectionStatus).label}
+                              </p>
+                            ) : null}
+                          </div>
+                        ) : null}
                         {selected.ackId ? (
-                          <p className="mt-1.5 font-mono text-[11px] text-status-success-fg">
+                          <p className="font-mono text-[11px] text-status-success-fg">
                             Confirmed Ref {selected.ackId} · Register Rev{' '}
                             {selected.acknowledgedRegisterRev}
                           </p>
@@ -900,14 +1129,27 @@ export function AdminCorrectionsPage() {
                       </Button>
                     ) : null}
                     {selected.status === 'APPROVED_PENDING_REGISTER_SYNC' && !isSelfSelected ? (
-                      <Button
-                        variant="primary"
-                        loading={busy}
-                        disabled={busy}
-                        onClick={() => void submitAck()}
-                      >
-                        Confirm Register Update
-                      </Button>
+                      selected.isWritebackStale ? (
+                        <Button
+                          variant="primary"
+                          loading={busy}
+                          disabled={busy}
+                          onClick={() => void submitStaleResolution()}
+                        >
+                          {staleAction === 'REISSUE_PENDING_APPROVAL'
+                            ? 'Close & Reissue Request'
+                            : 'Close Stale Update'}
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="primary"
+                          loading={busy}
+                          disabled={busy}
+                          onClick={() => void submitAck()}
+                        >
+                          Confirm Register Update
+                        </Button>
+                      )
                     ) : null}
                   </DialogFooter>
                 </>

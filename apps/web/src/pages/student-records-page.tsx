@@ -1,5 +1,6 @@
 import {
   CORRECTION_FIELD_META,
+  formatAcademicFieldValue,
   validateCorrectionFieldValue,
   validateEvidenceReference,
   type CorrectionFieldName,
@@ -17,6 +18,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSignOut } from '../components/auth/use-sign-out.js';
 import { PortalShell } from '../components/layout/portal-shell.js';
 import { resolveStudentNavRoute, STUDENT_NAV } from '../components/layout/student-nav.js';
 import { Badge } from '../components/ui/badge.js';
@@ -71,14 +73,9 @@ function formatScore(value: string | null, scale: string | null): string {
 function formatFieldDisplay(
   fieldName: CorrectionFieldName,
   value: string | null,
-  scale: string | null,
+  scale: 'PERCENTAGE' | 'CGPA_10' | 'CGPA_4' | null,
 ): string {
-  if (value === null || value === '') return 'Not recorded';
-  if (fieldName === 'has_active_backlog') return value === 'true' ? 'Yes' : 'No';
-  if (fieldName === 'tenth_score' || fieldName === 'twelfth_score' || fieldName === 'ug_cgpa') {
-    return formatScore(value, scale);
-  }
-  return value;
+  return formatAcademicFieldValue(fieldName, value, scale);
 }
 
 function correctionStatusMeta(status: CorrectionRequestItem['status']): {
@@ -94,6 +91,8 @@ function correctionStatusMeta(status: CorrectionRequestItem['status']): {
       return { label: 'Updated in Register', tone: 'success' };
     case 'REJECTED':
       return { label: 'Not Approved', tone: 'danger' };
+    case 'SUPERSEDED_STALE':
+      return { label: 'Closed — Record Changed', tone: 'neutral' };
   }
 }
 
@@ -384,6 +383,15 @@ export function StudentRecordsPage() {
     if (dest) window.location.assign(dest);
   }
 
+  const { signOutState, startSignOut, retrySignOut } = useSignOut({
+    csrfToken: session?.csrfToken,
+    onSessionCleared: () => {
+      setSession(null);
+      setSeasons([]);
+      setView(null);
+    },
+  });
+
   const ac = view?.academic ?? null;
   const userSubtitle = ac
     ? `${ac.rollNumber} · ${formatProgramme(ac.programmeType)} ${ac.programmeBranch}`
@@ -398,13 +406,9 @@ export function StudentRecordsPage() {
       navItems={STUDENT_NAV}
       activeNavId="records"
       onSelectNav={handleNav}
-      onSignOut={
-        session
-          ? () => {
-              void portalApi.logout(session.csrfToken).finally(() => window.location.assign('/'));
-            }
-          : undefined
-      }
+      onSignOut={session ? () => void startSignOut() : undefined}
+      signOutState={signOutState}
+      onRetrySignOut={() => void retrySignOut()}
       pageTitle="Academic & Offer Record"
       pageSubtitle={
         view
@@ -820,7 +824,12 @@ export function StudentRecordsPage() {
                         <div className="flex flex-wrap gap-1.5">
                           <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
                           {item.writebackStatus ? (
-                            <Badge tone={syncMeta.tone}>Register: {syncMeta.label}</Badge>
+                            <Badge tone={item.status === 'SUPERSEDED_STALE' ? 'neutral' : syncMeta.tone}>
+                              Register:{' '}
+                              {item.status === 'SUPERSEDED_STALE'
+                                ? 'Closed — Superseded'
+                                : syncMeta.label}
+                            </Badge>
                           ) : null}
                         </div>
                       </div>
@@ -834,7 +843,7 @@ export function StudentRecordsPage() {
                             {formatFieldDisplay(
                               item.fieldName,
                               item.currentValueSnapshot,
-                              item.scoreScale,
+                              item.currentValueScaleSnapshot,
                             )}
                           </p>
                         </div>
@@ -874,6 +883,32 @@ export function StudentRecordsPage() {
                             <span className="font-mono">{item.evidenceRef}</span>
                           )}
                         </p>
+                      ) : null}
+
+                      {item.status === 'SUPERSEDED_STALE' ? (
+                        <div className="mt-3 rounded border border-civic-border-soft bg-white p-3 text-xs text-civic-ink-secondary">
+                          <p className="font-semibold text-civic-ink">
+                            Closed because the official record changed
+                            {item.supersededAt ? ` · ${formatIst(item.supersededAt)}` : ''}
+                          </p>
+                          <p className="mt-1">
+                            {item.supersededReason ??
+                              'Another verified update changed your record before confirmation.'}
+                          </p>
+                          <p className="mt-1.5 font-medium text-civic-ink">
+                            {item.supersededByCorrectionId &&
+                            (item.supersededByCorrectionStatus === 'SUBMITTED' ||
+                              item.supersededByCorrectionStatus === 'APPROVED_PENDING_REGISTER_SYNC')
+                              ? `A replacement request has already been created and is currently ${correctionStatusMeta(item.supersededByCorrectionStatus).label}. Do not submit a duplicate request.`
+                              : item.supersededByCorrectionId &&
+                                  item.supersededByCorrectionStatus === 'RECONCILED_WITH_REGISTER'
+                                ? 'A replacement request for this change has already been confirmed in the official register.'
+                                : item.supersededByCorrectionId &&
+                                    item.supersededByCorrectionStatus
+                                  ? `A linked replacement request is currently ${correctionStatusMeta(item.supersededByCorrectionStatus).label}. Review your current official record above before submitting another request.`
+                                  : 'Check your current official record above and submit a new request only if a correction is still needed.'}
+                          </p>
+                        </div>
                       ) : null}
 
                       {item.reviewReason ? (

@@ -94,19 +94,42 @@ export const OidcStatusResponseSchema = z.object({
 });
 export type OidcStatusResponse = z.infer<typeof OidcStatusResponseSchema>;
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/**
+ * Strict loopback-host check used to prevent synthetic demo authentication
+ * from binding to wildcard or non-local interfaces (`PM-01`).
+ */
+export function isLoopbackHost(rawHost: string): boolean {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return false;
+  const unbracketed =
+    trimmed.startsWith('[') && trimmed.endsWith(']')
+      ? trimmed.slice(1, -1)
+      : trimmed;
+  return LOOPBACK_HOSTS.has(unbracketed);
+}
+
 /**
  * Fail-closed guard ensuring synthetic dev authentication can NEVER be enabled
- * in production or staging environments (even if someone sets ENABLE_DEV_AUTH=true).
+ * in production or staging environments, and when enabled MUST bind strictly
+ * to a loopback host (never `0.0.0.0`, `::`, or LAN/public addresses).
  */
 export function assertSafeDevAuth(
   nodeEnv: NodeEnv,
   appMode: AppMode,
   enableDevAuth: boolean,
+  apiHost?: string,
 ): void {
   if (!enableDevAuth) return;
   if (nodeEnv === 'production' || appMode !== 'demo') {
     throw new Error(
       `SECURITY_VIOLATION: ENABLE_DEV_AUTH=true is strictly forbidden when NODE_ENV=${nodeEnv} or APP_MODE=${appMode}.`,
+    );
+  }
+  if (apiHost !== undefined && !isLoopbackHost(apiHost)) {
+    throw new Error(
+      `SECURITY_VIOLATION: ENABLE_DEV_AUTH=true requires a loopback API_HOST (127.0.0.1, localhost, or ::1); got "${apiHost}".`,
     );
   }
 }

@@ -1,6 +1,6 @@
 # NIT Delhi Placement Portal — Student Visual Design Concepts (Task 2.1)
 
-> **Document status:** Tasks `2.1` & `2.2` (`COMPLETED`) · Task `2.3` (`READY FOR REVIEW`) · 18 December 2026  
+> **Document status:** Tasks `2.1`–`2.3` design & prototype specification (authoritative task completion status tracked in [MASTER_DEVELOPMENT_PLAN.md](../MASTER_DEVELOPMENT_PLAN.md)) · 18 December 2026  
 > **Authoritative tracker:** [MASTER_DEVELOPMENT_PLAN.md](../MASTER_DEVELOPMENT_PLAN.md)  
 > **Scope:** Visual design concept exploration (`2.1`), confirmed selection of **Concept 3 — Civic Clarity**, Coordinator/Admin workspace design (`2.2`), institute logo integration rules, and disposable synthetic interactive prototype (`2.3`).  
 > **Selected Direction:** **Concept 3 — Civic Clarity** (`[CONFIRMED]` by Ranjeet on 18 Dec 2026; exact authentic NIT Delhi campus photography remains placeholder until authorized assets are supplied). LPU's portal served strictly as institutional-identity inspiration only.

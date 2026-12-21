@@ -3,7 +3,12 @@ import { and, eq, sql } from 'drizzle-orm';
 import { Client, Pool } from 'pg';
 import { fromDrizzle, PgBoss } from 'pg-boss';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildSafePgBossConfig, createDatabaseClient } from './index.js';
+import {
+  assertLiveTestDatabaseIdentity,
+  buildIntegrationTestDbSpecs,
+  buildSafePgBossConfig,
+  createDatabaseClient,
+} from './index.js';
 import { runMigrations } from './migrate.js';
 import {
   academicCorrectionRequests,
@@ -22,6 +27,7 @@ import {
   placedDerivedSnapshots,
   placementSeasons,
   recruitmentRounds,
+  resumeLinkVersions,
   rosterEntries,
   rosterRevisionMembers,
   rosterRevisions,
@@ -32,6 +38,7 @@ import {
   verifiedOffers,
 } from './schema/index.js';
 import { seedDemoData } from './seed.js';
+import { seedLocalReviewDemoFixtures } from './seed-local-review-demo.js';
 
 /**
  * Live PostgreSQL 18 integration tests against isolated `placemd_test`.
@@ -72,6 +79,9 @@ describeLive('PostgreSQL 18 data foundation integrity & security suite (placemd_
   let readonlyPool: Pool;
 
   beforeAll(async () => {
+    // PM-12: Verify EVERY resolved test connection read-only BEFORE any migration/DDL/seed!
+    await assertLiveTestDatabaseIdentity(buildIntegrationTestDbSpecs(process.env));
+
     await runMigrations({ migratorConnectionString: MIGRATOR_URL! });
     // Repeat migration run immediately to verify strict idempotency
     await runMigrations({ migratorConnectionString: MIGRATOR_URL! });
@@ -1383,5 +1393,487 @@ describeLive('PostgreSQL 18 data foundation integrity & security suite (placemd_
       await connA.end();
       await connB.end();
     }
+  });
+
+  it('enforces composite roster provenance FK across matching role, same-drive role mismatch, cross-drive, cross-season, null source, finalized lock, and historical preservation (PM-05)', async () => {
+    const [season26] = await appClient.db
+      .select()
+      .from(placementSeasons)
+      .where(eq(placementSeasons.code, '2026-27'));
+    const [season27] = await appClient.db
+      .select()
+      .from(placementSeasons)
+      .where(eq(placementSeasons.code, '2027-28'));
+    const [adm01] = await appClient.db
+      .select()
+      .from(users)
+      .where(eq(users.canonicalCode, 'USR-ADM01'));
+    const [s01] = await appClient.db
+      .select()
+      .from(users)
+      .where(eq(users.canonicalCode, 'USR-S01'));
+    const [s01Member] = await appClient.db
+      .select()
+      .from(seasonMemberships)
+      .where(
+        and(
+          eq(seasonMemberships.seasonId, season26!.id),
+          eq(seasonMemberships.userId, s01!.id),
+        ),
+      );
+    const [asterRole] = await appClient.db
+      .select()
+      .from(driveRoles)
+      .where(eq(driveRoles.roleCode, 'ROLE-DEMO-SWE-01'));
+    const [beaconDrive] = await appClient.db
+      .select()
+      .from(drives)
+      .where(eq(drives.driveCode, 'DRV-DEMO-02'));
+    const [beaconSweRole] = await appClient.db
+      .select()
+      .from(driveRoles)
+      .where(eq(driveRoles.roleCode, 'ROLE-BEACON-SWE'));
+    const [beaconAnalystRole] = await appClient.db
+      .select()
+      .from(driveRoles)
+      .where(eq(driveRoles.roleCode, 'ROLE-BEACON-ANALYST'));
+
+    // Create a drive + role in a different season (2027-28)
+    const [otherDrive] = await appClient.db
+      .insert(drives)
+      .values({
+        driveCode: 'DRV-PM05-OTHER',
+        seasonId: season27!.id,
+        companyName: 'Cedar Test Corp',
+        status: 'DRAFT',
+        createdByUserId: adm01!.id,
+      })
+      .returning();
+    const [otherSeasonRole] = await appClient.db
+      .insert(driveRoles)
+      .values({
+        roleCode: 'ROLE-PM05-OTHER',
+        driveId: otherDrive!.id,
+        seasonId: season27!.id,
+        title: 'Test Engineer',
+        description: 'Synthetic PM-05 cross-season check role.',
+        jobType: 'FTE',
+        annualCtcInr: '900000.00',
+        status: 'DRAFT',
+      })
+      .returning();
+
+    // Handoff run bound specifically to (2026-27, DRV-DEMO-02, ROLE-BEACON-SWE)
+    const [runBeaconSwe] = await appClient.db
+      .insert(eligibilityHandoffRuns)
+      .values({
+        handoffRunCode: 'RUN-PM05-BEACON-SWE',
+        producer: 'MANUAL_EXCEL',
+        seasonId: season26!.id,
+        driveId: beaconDrive!.id,
+        driveRoleId: beaconSweRole!.id,
+        sourceRevision: 'pm05-rev-1',
+        asOf: new Date(),
+        payloadSha256: sha256('pm05-beacon-swe-payload'),
+        status: 'APPROVED',
+        stagedByUserId: adm01!.id,
+        approvedByUserId: adm01!.id,
+        approvedAt: new Date(),
+      })
+      .returning();
+
+    // 1. Matching source run & roster role succeeds and finalizes cleanly
+    const [matchedRev] = await appClient.db.transaction(async (tx) => {
+      const [rev] = await tx
+        .insert(rosterRevisions)
+        .values({
+          seasonId: season26!.id,
+          driveRoleId: beaconSweRole!.id,
+          revisionNo: 91,
+          sourceHandoffRunId: runBeaconSwe!.id,
+          sourceRevision: 'pm05-rev-1',
+          sourcePreparedAt: new Date(),
+          normalizedSetHash: sha256('pm05-matched-set'),
+          approvedCount: 1,
+          addedCount: 1,
+          isFinalized: false,
+          approvedByUserId: adm01!.id,
+        })
+        .returning();
+      await tx.insert(rosterRevisionMembers).values({
+        rosterRevisionId: rev!.id,
+        seasonId: season26!.id,
+        driveRoleId: beaconSweRole!.id,
+        seasonMembershipId: s01Member!.id,
+        rollNumberSnapshot: s01Member!.rollNumber,
+      });
+      return tx
+        .update(rosterRevisions)
+        .set({ isFinalized: true })
+        .where(eq(rosterRevisions.id, rev!.id))
+        .returning();
+    });
+    expect(matchedRev?.sourceHandoffRunId).toBe(runBeaconSwe!.id);
+    expect(matchedRev?.isFinalized).toBe(true);
+
+    // 2. Different role belonging to the SAME drive (ROLE-BEACON-ANALYST vs ROLE-BEACON-SWE on DRV-DEMO-02)
+    await expect(
+      appClient.db.insert(rosterRevisions).values({
+        seasonId: season26!.id,
+        driveRoleId: beaconAnalystRole!.id,
+        revisionNo: 92,
+        sourceHandoffRunId: runBeaconSwe!.id,
+        sourceRevision: 'pm05-bad-same-drive',
+        sourcePreparedAt: new Date(),
+        normalizedSetHash: sha256('pm05-bad-same-drive'),
+        approvedCount: 0,
+        addedCount: 0,
+        isFinalized: true,
+        approvedByUserId: adm01!.id,
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '23503');
+
+    // 3. Different drive (ROLE-DEMO-SWE-01 on DRV-DEMO-01 vs DRV-DEMO-02)
+    await expect(
+      appClient.db.insert(rosterRevisions).values({
+        seasonId: season26!.id,
+        driveRoleId: asterRole!.id,
+        revisionNo: 93,
+        sourceHandoffRunId: runBeaconSwe!.id,
+        sourceRevision: 'pm05-bad-cross-drive',
+        sourcePreparedAt: new Date(),
+        normalizedSetHash: sha256('pm05-bad-cross-drive'),
+        approvedCount: 0,
+        addedCount: 0,
+        isFinalized: true,
+        approvedByUserId: adm01!.id,
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '23503');
+
+    // 4. Different season (2027-28 role vs 2026-27 handoff run)
+    await expect(
+      appClient.db.insert(rosterRevisions).values({
+        seasonId: season27!.id,
+        driveRoleId: otherSeasonRole!.id,
+        revisionNo: 94,
+        sourceHandoffRunId: runBeaconSwe!.id,
+        sourceRevision: 'pm05-bad-cross-season',
+        sourcePreparedAt: new Date(),
+        normalizedSetHash: sha256('pm05-bad-cross-season'),
+        approvedCount: 0,
+        addedCount: 0,
+        isFinalized: true,
+        approvedByUserId: adm01!.id,
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '23503');
+
+    // 5. Permitted NULL source reference (e.g., manual legacy/appeal revision without handoff run)
+    const [nullSourceRev] = await appClient.db
+      .insert(rosterRevisions)
+      .values({
+        seasonId: season26!.id,
+        driveRoleId: beaconAnalystRole!.id,
+        revisionNo: 95,
+        sourceHandoffRunId: null,
+        sourceRevision: 'pm05-null-source',
+        sourcePreparedAt: new Date(),
+        normalizedSetHash: sha256('pm05-null-source'),
+        approvedCount: 0,
+        addedCount: 0,
+        isFinalized: true,
+        approvedByUserId: adm01!.id,
+      })
+      .returning();
+    expect(nullSourceRev?.sourceHandoffRunId).toBeNull();
+    expect(nullSourceRev?.isFinalized).toBe(true);
+
+    // 6. Finalized roster protection preserved (cannot insert extra member or unfinalize/repoint source)
+    const [s02] = await appClient.db
+      .select()
+      .from(users)
+      .where(eq(users.canonicalCode, 'USR-S02'));
+    const [s02Member] = await appClient.db
+      .select()
+      .from(seasonMemberships)
+      .where(
+        and(
+          eq(seasonMemberships.seasonId, season26!.id),
+          eq(seasonMemberships.userId, s02!.id),
+        ),
+      );
+    await expect(
+      appClient.db.insert(rosterRevisionMembers).values({
+        rosterRevisionId: matchedRev!.id,
+        seasonId: season26!.id,
+        driveRoleId: beaconSweRole!.id,
+        seasonMembershipId: s02Member!.id,
+        rollNumberSnapshot: s02Member!.rollNumber,
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+    await expect(
+      migratorClient.db
+        .update(rosterRevisions)
+        .set({ isFinalized: false })
+        .where(eq(rosterRevisions.id, matchedRev!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+    await expect(
+      appClient.db
+        .update(rosterRevisions)
+        .set({ sourceHandoffRunId: null })
+        .where(eq(rosterRevisions.id, matchedRev!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '42501');
+
+    // 7. Historical revisions & referenced handoff runs preserved intact
+    await expect(
+      migratorClient.db
+        .delete(eligibilityHandoffRuns)
+        .where(eq(eligibilityHandoffRuns.id, runBeaconSwe!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '23001');
+    await expect(
+      migratorClient.db
+        .delete(rosterRevisions)
+        .where(eq(rosterRevisions.id, matchedRev!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+    const persisted = await migratorClient.db
+      .select()
+      .from(rosterRevisionMembers)
+      .where(eq(rosterRevisionMembers.rosterRevisionId, matchedRev!.id));
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0]?.seasonMembershipId).toBe(s01Member!.id);
+  });
+
+  it('maintains coherent resume_link_versions on fresh seed, repeat idempotency, manual edits, snapshots, and empty state (PM-06)', async () => {
+    const [season26] = await appClient.db
+      .select()
+      .from(placementSeasons)
+      .where(eq(placementSeasons.code, '2026-27'));
+    const loadMemberByCode = async (code: string) => {
+      const [u] = await appClient.db.select().from(users).where(eq(users.canonicalCode, code));
+      const [m] = await appClient.db
+        .select()
+        .from(seasonMemberships)
+        .where(and(eq(seasonMemberships.seasonId, season26!.id), eq(seasonMemberships.userId, u!.id)));
+      return { user: u!, member: m! };
+    };
+
+    // 1. Fresh seedDemoData initialized v1 SEED_BACKFILL for all 12 seeded cohort memberships
+    const seededCodes = Array.from({ length: 12 }, (_, i) => `USR-S${String(i + 1).padStart(2, '0')}`);
+    for (const code of seededCodes) {
+      const { member: m } = await loadMemberByCode(code);
+      expect(m.currentResumeUrl).not.toBeNull();
+      const vers = await migratorClient.db
+        .select()
+        .from(resumeLinkVersions)
+        .where(eq(resumeLinkVersions.seasonMembershipId, m.id));
+      expect(vers.length).toBeGreaterThanOrEqual(1);
+      const v1 = vers.find((v) => v.versionNumber === 1);
+      expect(v1?.changeSource).toBe('SEED_BACKFILL');
+      expect(v1?.resumeUrl).toBe(m.currentResumeUrl);
+      expect(v1?.linkType).toBe('DIRECT_PDF_URL');
+      expect(v1?.createdAt.toISOString()).toBe(m.registeredAt?.toISOString());
+    }
+
+    // 2. Simulate manual edit on USR-S02 + immutable registration receipt snapshot before running review fixture
+    const s02Before = await loadMemberByCode('USR-S02');
+    const s02ManualUrl = 'https://drive.google.com/file/d/MANUAL_S02_USER_EDIT/view';
+    await appClient.db.transaction(async (tx) => {
+      await tx.insert(resumeLinkVersions).values({
+        seasonId: season26!.id,
+        seasonMembershipId: s02Before.member.id,
+        versionNumber: 2,
+        resumeUrl: s02ManualUrl,
+        linkType: 'GOOGLE_DRIVE_FILE',
+        displayLabel: 'My Edited Resume',
+        changeSource: 'PROFILE_UPDATE',
+        changedByUserId: s02Before.user.id,
+      });
+      await tx
+        .update(seasonMemberships)
+        .set({
+          currentResumeUrl: s02ManualUrl,
+          version: sql`${seasonMemberships.version} + 1`,
+          registrationReceiptCode: 'RCPT-PM06-S02',
+          registrationConfirmedAt: new Date(),
+          registrationReceiptSnapshot: {
+            submittedResumeUrl: 'https://demo.invalid/resumes/s02-a.pdf',
+            reviewAcknowledged: true,
+          },
+        })
+        .where(eq(seasonMemberships.id, s02Before.member.id));
+    });
+
+    // 3. Empty resume state member must remain null with 0 history rows across repeated seeds
+    const [emptyUser] = await migratorClient.db
+      .insert(users)
+      .values({
+        canonicalCode: 'USR-PM06-EMPTY',
+        fullName: 'PM06 Empty Resume Test',
+        institutionalEmail: 'pm06empty@demo.invalid',
+        isSyntheticDemo: true,
+        status: 'ACTIVE',
+      })
+      .returning();
+    const [emptyMem] = await migratorClient.db
+      .insert(seasonMemberships)
+      .values({
+        seasonId: season26!.id,
+        userId: emptyUser!.id,
+        rollNumber: '26PM06E01',
+        programmeType: 'B_TECH',
+        programmeBranch: 'ECE',
+        registrationStatus: 'COHORT_PRELOADED',
+        currentResumeUrl: null,
+      })
+      .returning();
+
+    // 4. Run seedLocalReviewDemoFixtures + repeat BOTH seeds to prove idempotency & version bumps
+    const review1 = await seedLocalReviewDemoFixtures({
+      connectionString: MIGRATOR_URL!,
+      nodeEnv: 'test',
+      appMode: 'demo',
+    });
+    expect(review1.resumesSeeded).toEqual([
+      'S01:v2:GOOGLE_DRIVE_FILE',
+      'S03:v2:GOOGLE_DOCS',
+      'S04:v2:GOOGLE_DRIVE_FOLDER',
+    ]);
+    // Earlier test #5 already created APP-TEST-S01 on ROLE-DEMO-SWE-01 for USR-S01,
+    // so seedLocalReviewDemoFixtures must NOT create a duplicate application row.
+    expect(review1.s01AppSnapshotSeeded).toBe(false);
+
+    const review2 = await seedLocalReviewDemoFixtures({
+      connectionString: MIGRATOR_URL!,
+      nodeEnv: 'test',
+      appMode: 'demo',
+    });
+    expect(review2.resumesSeeded).toEqual([]);
+    expect(review2.s01AppSnapshotSeeded).toBe(false);
+
+    await seedDemoData({
+      connectionString: MIGRATOR_URL!,
+      nodeEnv: 'test',
+      appMode: 'demo',
+    });
+
+    // 5. Verify current URL <-> latest history consistency & incremented membership.version
+    for (const [code, expectedUrl, expectedType] of [
+      ['USR-S01', 'https://drive.google.com/file/d/DEMO_S01_RESUME_V2/view', 'GOOGLE_DRIVE_FILE'],
+      ['USR-S03', 'https://docs.google.com/document/d/DEMO_S03_RESUME_DOC/edit', 'GOOGLE_DOCS'],
+      ['USR-S04', 'https://drive.google.com/drive/folders/DEMO_S04_RESUME_FOLDER', 'GOOGLE_DRIVE_FOLDER'],
+    ] as const) {
+      const m = await loadMemberByCode(code);
+      const vers = await migratorClient.db
+        .select()
+        .from(resumeLinkVersions)
+        .where(eq(resumeLinkVersions.seasonMembershipId, m.member.id));
+      expect(m.member.version).toBe(2);
+      expect(m.member.currentResumeUrl).toBe(expectedUrl);
+      expect(vers).toHaveLength(2);
+      const v2 = vers.find((v) => v.versionNumber === 2);
+      expect(v2?.resumeUrl).toBe(expectedUrl);
+      expect(v2?.linkType).toBe(expectedType);
+      expect(v2?.changeSource).toBe('PROFILE_UPDATE');
+    }
+
+    // 6. Manually edited S02 & its immutable receipt snapshot remain untouched
+    const s02After = await loadMemberByCode('USR-S02');
+    const s02Vers = await migratorClient.db
+      .select()
+      .from(resumeLinkVersions)
+      .where(eq(resumeLinkVersions.seasonMembershipId, s02After.member.id));
+    expect(s02After.member.currentResumeUrl).toBe(s02ManualUrl);
+    expect(s02After.member.version).toBe(2);
+    expect(s02Vers).toHaveLength(2);
+    expect(
+      (s02After.member.registrationReceiptSnapshot as { submittedResumeUrl?: string } | null)
+        ?.submittedResumeUrl,
+    ).toBe('https://demo.invalid/resumes/s02-a.pdf');
+
+    // Immutable application_versions snapshot preserves v1 (s01-a.pdf) even though current link is v2
+    // (Verified via a fresh ROLE-BEACON-ANALYST application for USR-S01 referencing the existing finalized rev 95)
+    const [beaconDrive2] = await migratorClient.db
+      .select()
+      .from(drives)
+      .where(eq(drives.driveCode, 'DRV-DEMO-02'));
+    const [beaconAnalyst2] = await migratorClient.db
+      .select()
+      .from(driveRoles)
+      .where(eq(driveRoles.roleCode, 'ROLE-BEACON-ANALYST'));
+    const [rev95] = await migratorClient.db
+      .select()
+      .from(rosterRevisions)
+      .where(and(eq(rosterRevisions.driveRoleId, beaconAnalyst2!.id), eq(rosterRevisions.revisionNo, 95)));
+    const s01After = await loadMemberByCode('USR-S01');
+    const [pm06App] = await migratorClient.db
+      .insert(applications)
+      .values({
+        seasonId: season26!.id,
+        driveId: beaconDrive2!.id,
+        driveRoleId: beaconAnalyst2!.id,
+        seasonMembershipId: s01After.member.id,
+        receiptCode: 'APP-PM06-S01',
+        status: 'SUBMITTED',
+        activeVersionNo: 1,
+        submittedAt: new Date(),
+      })
+      .returning();
+    await migratorClient.db.insert(applicationVersions).values({
+      applicationId: pm06App!.id,
+      driveRoleId: beaconAnalyst2!.id,
+      versionNumber: 1,
+      rosterRevisionId: rev95!.id,
+      submittedResumeUrl: 'https://demo.invalid/resumes/s01-a.pdf',
+      snapshotRollNumber: s01After.member.rollNumber,
+      snapshotFullName: s01After.user.fullName,
+      snapshotInstitutionalEmail: s01After.user.institutionalEmail,
+      snapshotBranch: s01After.member.programmeBranch,
+      snapshotCgpaLatest: '8.62',
+      snapshotHasActiveBacklog: false,
+      submittedAt: new Date(),
+    });
+    // Re-run seedLocalReviewDemoFixtures + append v3; verify app snapshot stays at s01-a.pdf
+    await appClient.db.transaction(async (tx) => {
+      await tx.insert(resumeLinkVersions).values({
+        seasonId: season26!.id,
+        seasonMembershipId: s01After.member.id,
+        versionNumber: 3,
+        resumeUrl: 'https://drive.google.com/file/d/DEMO_S01_RESUME_V3/view',
+        linkType: 'GOOGLE_DRIVE_FILE',
+        displayLabel: 'V3 Resume',
+        changeSource: 'PROFILE_UPDATE',
+        changedByUserId: s01After.user.id,
+      });
+      await tx
+        .update(seasonMemberships)
+        .set({
+          currentResumeUrl: 'https://drive.google.com/file/d/DEMO_S01_RESUME_V3/view',
+          version: sql`${seasonMemberships.version} + 1`,
+        })
+        .where(eq(seasonMemberships.id, s01After.member.id));
+    });
+    const review3 = await seedLocalReviewDemoFixtures({
+      connectionString: MIGRATOR_URL!,
+      nodeEnv: 'test',
+      appMode: 'demo',
+    });
+    expect(review3.resumesSeeded).toEqual([]);
+    const [s01AppV1] = await migratorClient.db
+      .select()
+      .from(applicationVersions)
+      .where(eq(applicationVersions.applicationId, pm06App!.id));
+    expect(s01AppV1?.submittedResumeUrl).toBe('https://demo.invalid/resumes/s01-a.pdf');
+
+    // 7. Empty resume member stays null with 0 history rows
+    const [emptyAfter] = await migratorClient.db
+      .select()
+      .from(seasonMemberships)
+      .where(eq(seasonMemberships.id, emptyMem!.id));
+    const emptyVers = await migratorClient.db
+      .select()
+      .from(resumeLinkVersions)
+      .where(eq(resumeLinkVersions.seasonMembershipId, emptyMem!.id));
+    expect(emptyAfter?.currentResumeUrl).toBeNull();
+    expect(emptyAfter?.version).toBe(1);
+    expect(emptyVers).toHaveLength(0);
   });
 });

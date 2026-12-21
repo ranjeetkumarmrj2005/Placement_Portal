@@ -10,6 +10,8 @@ import {
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { cn } from '../../lib/utils.js';
+import { SignOutStatusScreen } from '../auth/sign-out-status-screen.js';
+import type { SignOutState } from '../auth/use-sign-out.js';
 import { Button } from '../ui/button.js';
 import {
   DropdownMenu,
@@ -60,6 +62,8 @@ export interface PortalShellProps {
   unreadInboxCount?: number;
   onOpenInbox?: () => void;
   onSignOut?: () => void;
+  signOutState?: SignOutState;
+  onRetrySignOut?: () => void;
   children: ReactNode;
 }
 
@@ -115,9 +119,16 @@ export function PortalShell({
   unreadInboxCount = 0,
   onOpenInbox,
   onSignOut,
+  signOutState,
+  onRetrySignOut,
   children,
 }: PortalShellProps) {
   const [collapsed, setCollapsed] = useState(false);
+
+  // Hide all private workspace content immediately when sign-out is pending, completed, or failed (PM-11).
+  if (signOutState && signOutState.phase !== 'idle') {
+    return <SignOutStatusScreen state={signOutState} onRetry={onRetrySignOut} />;
+  }
 
   const isAdmin = role === 'admin';
   const railBg = isAdmin ? 'bg-civic-admin' : 'bg-civic-teal';

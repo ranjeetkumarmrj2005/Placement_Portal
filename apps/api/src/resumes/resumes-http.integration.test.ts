@@ -9,7 +9,9 @@ import {
   and,
   applications,
   applicationVersions,
+  assertLiveTestDatabaseIdentity,
   auditEvents,
+  buildSecurityTestDbSpecs,
   createDatabaseClient,
   driveRoles,
   eq,
@@ -26,6 +28,7 @@ import {
 } from '@placemd/db';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AccessGuard } from '../../dist/auth/access.guard.js';
+import { registerPrivateCachePolicy } from '../../dist/auth/cache-policy.js';
 import { AuthController } from '../../dist/auth/auth.controller.js';
 import { AuthorizationService } from '../../dist/auth/authorization.service.js';
 import { ApiExceptionFilter } from '../../dist/auth/errors.js';
@@ -80,6 +83,7 @@ describe('Task 4.4 Resume Management HTTP security & integrity suite', () => {
   }
 
   beforeAll(async () => {
+    await assertLiveTestDatabaseIdentity(buildSecurityTestDbSpecs(process.env));
     appDb = createDatabaseClient(appUrl, { max: 6 });
     migDb = createDatabaseClient(migratorUrl, { max: 2 });
 
@@ -115,6 +119,7 @@ describe('Task 4.4 Resume Management HTTP security & integrity suite', () => {
     );
     app.setGlobalPrefix('api');
     await app.register(fastifyCookie);
+    registerPrivateCachePolicy(app.getHttpAdapter().getInstance());
     await app.init();
     await app.getHttpAdapter().getInstance().ready();
 

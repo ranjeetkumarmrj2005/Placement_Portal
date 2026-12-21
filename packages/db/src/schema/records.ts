@@ -73,8 +73,9 @@ export const studentProfiles = appSchema.table(
       { onDelete: 'restrict' },
     ),
     bonafideVerifiedAt: tzTimestamp('bonafide_verified_at'),
-    // Authoritative register revision mirror
+    // Authoritative register revision mirror & independent contact-field revision (PM-10)
     registerRevision: integer('register_revision').notNull().default(0),
+    contactRevision: integer('contact_revision').notNull().default(0),
     lastSyncedAt: tzTimestamp('last_synced_at'),
     updatedAt: tzTimestamp('updated_at').notNull().default(sql`clock_timestamp()`),
   },
@@ -110,6 +111,10 @@ export const studentProfiles = appSchema.table(
     check(
       'chk_student_profiles_register_rev_nonneg',
       sql`${t.registerRevision} >= 0`,
+    ),
+    check(
+      'chk_student_profiles_contact_rev_nonneg',
+      sql`${t.contactRevision} >= 0`,
     ),
   ],
 );
@@ -203,7 +208,9 @@ export const academicCorrectionRequests = appSchema.table(
     semesterNumber: smallint('semester_number'),
     scoreScale: scoreScaleEnum('score_scale'),
     sourceRegisterRevision: integer('source_register_revision').notNull().default(0),
+    sourceContactRevision: integer('source_contact_revision'),
     currentValueSnapshot: text('current_value_snapshot'),
+    currentValueScaleSnapshot: scoreScaleEnum('current_value_scale_snapshot'),
     proposedValue: text('proposed_value').notNull(),
     reason: text('reason').notNull(),
     evidenceRef: text('evidence_ref'),
@@ -218,6 +225,12 @@ export const academicCorrectionRequests = appSchema.table(
     }),
     reviewReason: text('review_reason'),
     reviewedAt: tzTimestamp('reviewed_at'),
+    supersededByUserId: uuid('superseded_by_user_id').references(() => users.id, {
+      onDelete: 'restrict',
+    }),
+    supersededReason: text('superseded_reason'),
+    supersededAt: tzTimestamp('superseded_at'),
+    supersededByCorrectionId: uuid('superseded_by_correction_id'),
     registerRevisionAcked: integer('register_revision_acked'),
     version: integer('version').notNull().default(1),
     createdAt: tzTimestamp('created_at').notNull().default(sql`clock_timestamp()`),
@@ -228,6 +241,11 @@ export const academicCorrectionRequests = appSchema.table(
       name: 'fk_academic_corrections_season_member',
       columns: [t.seasonId, t.seasonMembershipId],
       foreignColumns: [seasonMemberships.seasonId, seasonMemberships.id],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'fk_academic_corrections_superseded_by',
+      columns: [t.supersededByCorrectionId],
+      foreignColumns: [t.id],
     }).onDelete('restrict'),
     index('idx_academic_corrections_status').on(t.seasonMembershipId, t.status),
     index('idx_academic_corrections_season_status_created').on(
@@ -244,6 +262,18 @@ export const academicCorrectionRequests = appSchema.table(
     check(
       'chk_academic_correction_no_self_review',
       sql`${t.reviewedByUserId} IS NULL OR ${t.reviewedByUserId} <> ${t.requestedByUserId}`,
+    ),
+    check(
+      'chk_academic_correction_no_self_supersede',
+      sql`${t.supersededByUserId} IS NULL OR ${t.supersededByUserId} <> ${t.requestedByUserId}`,
+    ),
+    check(
+      'chk_academic_correction_superseded_complete',
+      sql`${t.status}::text <> 'SUPERSEDED_STALE' OR (${t.supersededByUserId} IS NOT NULL AND ${t.supersededAt} IS NOT NULL AND char_length(btrim(coalesce(${t.supersededReason}, ''))) > 0)`,
+    ),
+    check(
+      'chk_academic_correction_source_contact_rev_nonneg',
+      sql`${t.sourceContactRevision} IS NULL OR ${t.sourceContactRevision} >= 0`,
     ),
     check(
       'chk_academic_correction_decision_complete',

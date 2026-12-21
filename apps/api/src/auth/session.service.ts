@@ -24,6 +24,11 @@ import type { ApiEnv } from '../env.js';
 import { API_ENV_TOKEN, DB_CLIENT_TOKEN } from '../tokens.js';
 import type { RequestAuthContext } from './decorators.js';
 import { AccessError } from './errors.js';
+import {
+  DenialWithAuditError,
+  runWithDenialAudit,
+  writeDenialAuditSafely,
+} from './denial-audit.js';
 
 export function generateOpaqueSessionToken(): string {
   return crypto.randomBytes(32).toString('base64url');
@@ -115,8 +120,9 @@ export class SessionService {
   ): Promise<CreatedSession> {
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      const [user] = await tx
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        const [user] = await tx
         .select({
           id: users.id,
           canonicalCode: users.canonicalCode,
@@ -149,19 +155,21 @@ export class SessionService {
       let activeRole: RoleCode;
       if (preferredRole) {
         if (!grants.some((g) => g.role === preferredRole)) {
-          await tx.insert(auditEvents).values({
-            actorUserId: user.id,
-            actingRoleContext: 'SYSTEM_WORKER',
-            entityType: 'session',
-            entityId: user.canonicalCode,
-            action: 'ROLE_ESCALATION_DENIED',
-            reason: `Requested role ${preferredRole} not granted during sign-in.`,
-            requestId,
-          });
-          throw new AccessError(
-            HttpStatus.FORBIDDEN,
-            'ROLE_ESCALATION_FORBIDDEN',
-            'Requested role context is not assigned to this account.',
+          throw new DenialWithAuditError(
+            new AccessError(
+              HttpStatus.FORBIDDEN,
+              'ROLE_ESCALATION_FORBIDDEN',
+              'Requested role context is not assigned to this account.',
+            ),
+            {
+              actorUserId: user.id,
+              actingRoleContext: 'SYSTEM_WORKER',
+              entityType: 'session',
+              entityId: user.canonicalCode,
+              action: 'ROLE_ESCALATION_DENIED',
+              reason: `Requested role ${preferredRole} not granted during sign-in.`,
+              requestId,
+            },
           );
         }
         activeRole = preferredRole;
@@ -229,10 +237,11 @@ export class SessionService {
           availableRoles: grants,
           csrfToken,
           expiresAt: inserted.expiresAt.toISOString(),
-          mode: this.env.APP_MODE,
-        },
-      };
-    });
+            mode: this.env.APP_MODE,
+          },
+        };
+      }),
+    );
   }
 
   /**
@@ -407,7 +416,7 @@ export class SessionService {
     );
 
     if (!matching) {
-      await db.insert(auditEvents).values({
+      await writeDenialAuditSafely(db, {
         actorUserId: auth.userId,
         actingRoleContext: auth.activeRoleContext,
         seasonId: seasonId ?? null,
@@ -436,6 +445,7 @@ export class SessionService {
             isNull(userRoleAssignments.revokedAt),
           ),
         )
+        .for('share')
         .limit(1);
 
       if (!liveGrant) {

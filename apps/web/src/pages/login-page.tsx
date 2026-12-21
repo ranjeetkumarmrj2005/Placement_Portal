@@ -20,6 +20,10 @@ import { AlertBanner } from '../components/ui/feedback.js';
 export function LoginPage() {
   const [noticeVisible, setNoticeVisible] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [sessionExpiredNotice] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('signedOut') === 'expired';
+  });
   const helpPanelId = useId();
   const helpWrapRef = useRef<HTMLDivElement | null>(null);
   const helpTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -112,6 +116,12 @@ export function LoginPage() {
                 <span>Sign in with NIT Delhi Account</span>
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </Button>
+
+              {sessionExpiredNotice && !noticeVisible ? (
+                <AlertBanner tone="info" title="Previous session ended">
+                  Your previous session had already expired. Sign in again to continue.
+                </AlertBanner>
+              ) : null}
 
               {noticeVisible ? (
                 <AlertBanner tone="info" title="Sign-in not yet connected">

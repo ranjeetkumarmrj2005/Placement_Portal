@@ -5,6 +5,7 @@ import {
   type CorrectionRequestItem,
   type RegistrationDraftSaveRequest,
   type RegistrationReceipt,
+  type ResolveStaleCorrection,
   type ReviewCorrectionDecision,
   type ReviewerCorrectionItem,
   type SeasonRegistrationView,
@@ -47,6 +48,7 @@ async function requestJson<T>(
     ...options,
     headers,
     credentials: 'include',
+    cache: 'no-store',
   });
 
   if (!res.ok) {
@@ -177,6 +179,24 @@ export const portalApi = {
   ): Promise<{ item: ReviewerCorrectionItem; idempotentReplay: boolean }> {
     return requestJson<{ item: ReviewerCorrectionItem; idempotentReplay: boolean }>(
       `/api/records/review/corrections/${encodeURIComponent(correctionId)}/acknowledge`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      csrfToken,
+    );
+  },
+
+  resolveStaleCorrection(
+    correctionId: string,
+    payload: ResolveStaleCorrection,
+    csrfToken: string,
+  ): Promise<{ closedItem: ReviewerCorrectionItem; replacementItem: ReviewerCorrectionItem | null }> {
+    return requestJson<{
+      closedItem: ReviewerCorrectionItem;
+      replacementItem: ReviewerCorrectionItem | null;
+    }>(
+      `/api/records/review/corrections/${encodeURIComponent(correctionId)}/resolve-stale`,
       {
         method: 'POST',
         body: JSON.stringify(payload),

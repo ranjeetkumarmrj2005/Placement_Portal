@@ -1,6 +1,6 @@
 # NIT Delhi Placement Portal — Roles, Permissions & State Workflows
 
-> **Document status:** Task `0.3` deliverable (`READY FOR REVIEW` — Revised) · 18 December 2026  
+> **Document status:** Task `0.3` baseline specification (authoritative task completion status tracked in [MASTER_DEVELOPMENT_PLAN.md](../MASTER_DEVELOPMENT_PLAN.md)) · 18 December 2026  
 > **Authoritative tracker:** [MASTER_DEVELOPMENT_PLAN.md](../MASTER_DEVELOPMENT_PLAN.md)  
 > **Scope:** Role-based access control, coordinator assignment & conflict-of-interest guardrails, bulk operation safety, state transition tables across all workflows, and concrete scenario verification.
 
@@ -30,7 +30,7 @@ All permissions are **server-enforced** on every API request, file upload, and d
 | | View another student's academics/offers | Deny | Minimum assigned-drive fields only | Authorized scope only (audited) | Deny | `[PROPOSED]` (`Q02`, `Q03`) |
 | | Submit individual correction request | Allow (own) | Own Student context only | Deny | Deny | `[CONFIRMED]` |
 | | Review/approve academic correction & trigger register sync | Deny | Review if delegated (`Q02`); **never self** | Allow with reason; **never self** | Reconcile writeback ack | `[CONFIRMED]` (`Q02`, `Q03`, `Q13`) |
-| | Bulk update verified academic records | Deny | Deny (unless explicitly delegated; **never self-affected**) | Allow (preview + diff + audit; **never self-affected**) | Flag impacted drives & conflicts | `[CONFIRMED]` (Refinements #4 & #5) |
+| | Bulk update verified academic records *(deferred to `5.2`; individual corrections in `4.3`)* | Deny | Deny (unless explicitly delegated; **never self-affected**) | Allow (preview + diff + audit; **never self-affected**) | Flag impacted drives & conflicts | `[CONFIRMED]` (Refinements #4 & #5; `PM-14` scope alignment) |
 | **Resume URLs** | Update/preview own profile resume URL | Allow (own) | Own Student context only | Deny | Deny | `[CONFIRMED]` (`Q14`) |
 | | View another student's submitted resume URL | Deny | Assigned drive applicants only | Authorized scope only | Deny | `[PROPOSED]` |
 | **Coordinator Scope** | Assign/revoke coordinators on a Drive | Deny | Deny | Allow (audited) | Deny | `[PROPOSED]` (`Q13`) |
@@ -80,7 +80,7 @@ Because Student Placement Coordinators may simultaneously be graduating students
    If a coordinator is on an approved/staged eligible roster or holds an active/historical application in any `DriveRole` under a `Drive`, the server blocks coordinator actions on that `Drive` (`403 CONFLICT_OF_INTEREST_DRIVE_LOCK`) and directs the workflow to an independent coordinator or `Administrator`.
 
 ### 2.4 Bulk Operation Guardrails (Including Omission-Driven Impacts) `[CONFIRMED / PROPOSED]`
-Applies to **Bulk Verified Academic Sync (`4.3`)**, **Bulk Eligibility Roster Import (`5.2`)**, **Bulk Round Result Import (`7.1`)**, and **Bulk Notification Publish (`5.4`, `7.2`)**:
+Applies to **Bulk Verified Academic Sync (`5.2`, deferred from `4.3`)**, **Bulk Eligibility Roster Import (`5.2`, distinct from academic sync)**, **Bulk Round Result Import (`7.1`)**, and **Bulk Notification Publish (`5.4`, `7.2`)**:
 1. **Mandatory Two-Phase `Stage/Preview -> Confirm`:** No bulk upload or action mutates live records directly. Staging generates a `preview_token` over the full computed delta (`additions`, `updates`, `omissions/removals`, and `impacted_active_drives`).
 2. **Full Affected-Set Conflict-of-Interest Check `[CONFIRMED]`:**  
    The server computes `affected_student_ids` as the **union** of:
@@ -88,7 +88,7 @@ Applies to **Bulk Verified Academic Sync (`4.3`)**, **Bulk Eligibility Roster Im
    - All students **omitted** from the uploaded batch whose active state changes or gets flagged as a result (e.g., previously `ELIGIBLE_APPROVED` students omitted from a replacement eligibility spreadsheet, or active applicants omitted from a round sheet and marked `PENDING_UNREPORTED`).
    If `actor_user_id`'s own `student_id` appears **anywhere** in `affected_student_ids` (included or omitted):
    - In **Eligibility / Round Imports**: Confirmation is blocked (`403 SELF_ACTION_FORBIDDEN`) and must be executed by an independent coordinator or `Administrator`.
-   - In **Bulk Verified Academic Sync**: Any self-row is quarantined/blocked from actor auto-commit and routed to an independent second reviewer (`Administrator`).
+   - In **Bulk Verified Academic Sync *(deferred to `5.2`)*:** Any self-row is quarantined/blocked from actor auto-commit and routed to an independent second reviewer (`Administrator`).
 3. **Optimistic Concurrency & Atomicity:** Confirmation checks `expected_version` and `preview_token` inside a database transaction (`409 STALE_PREVIEW` if live data changed after preview).
 4. **Hardened Spreadsheet Handling:** Reject malformed/oversized `.xlsx` files; parse roll numbers strictly as text (preserving leading zeros; flagging scientific notation); reject duplicate IDs and wrong-type cells; neutralize formula prefixes on export (`=`, `+`, `-`, `@`, `\t`, `\r`).
 
@@ -111,7 +111,7 @@ Applies to **Bulk Verified Academic Sync (`4.3`)**, **Bulk Eligibility Roster Im
 | `AcademicCorrection: SUBMITTED` | Approve correction (requires authoritative register sync) | `APPROVED_PENDING_REGISTER_SYNC` | Authorized Staff / Admin (`Q02`) | `actor != target_student`; reason & evidence verified; creates `RegisterWriteback` (`writeback_key`) | `ACADEMIC_CORRECTION_APPROVED_PENDING_SYNC` | Self-approval fails (`403 SELF_ACTION_FORBIDDEN`). Portal shows pending-sync badge and blocks older bulk imports from silently overwriting the pending value; past submitted applications remain frozen (`4.3`). |
 | `APPROVED_PENDING_REGISTER_SYNC` | Authoritative register acknowledges & returns updated `register_revision` | `RECONCILED_WITH_REGISTER` | Authorized Staff / Integration Boundary | Matching `writeback_key` acknowledged; `register_revision` increments monotonically | `ACADEMIC_CORRECTION_RECONCILED` | Replay of same ack is idempotent; flags active drives if updated value impacts criteria (`Q04`, `Q15`). |
 | `AcademicCorrection: SUBMITTED` | Reject correction | `REJECTED` | Authorized Staff / Admin | `actor != target_student`; rejection reason mandatory | `ACADEMIC_CORRECTION_REJECTED` | Student notified privately with reason; authoritative register unchanged. |
-| `AcademicRegister: rev(r)` | Stage & confirm bulk academic sync from authoritative register | `AcademicRegister: rev(r+1)` | Administrator | Hardened `.xlsx`/feed preview token; `expected_version` matches; self-rows quarantined; conflict check against `APPROVED_PENDING_REGISTER_SYNC` | `BULK_ACADEMICS_RECONCILED` | Stale preview -> `409`; rows conflicting with un-reconciled portal corrections are flagged in staging for explicit operator resolution (never silently clobbered); affected active drives flagged (`Q04`, `Q15`). |
+| `AcademicRegister: rev(r)` | Stage & confirm bulk academic sync from authoritative register *(deferred to `5.2`, distinct from eligibility import)* | `AcademicRegister: rev(r+1)` | Administrator | Hardened `.xlsx`/feed preview token; `expected_version` matches; self-rows quarantined; conflict check against `APPROVED_PENDING_REGISTER_SYNC` | `BULK_ACADEMICS_RECONCILED` | Stale preview -> `409`; rows conflicting with un-reconciled portal corrections are flagged in staging for explicit operator resolution (never silently clobbered); affected active drives flagged (`Q04`, `Q15`). |
 
 ---
 

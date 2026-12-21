@@ -30,6 +30,11 @@ import {
   type DatabaseClient,
 } from '@placemd/db';
 import { AccessError } from '../auth/errors.js';
+import {
+  DenialWithAuditError,
+  runWithDenialAudit,
+  writeDenialAuditSafely,
+} from '../auth/denial-audit.js';
 import type { RequestAuthContext } from '../auth/decorators.js';
 import { DB_CLIENT_TOKEN } from '../tokens.js';
 
@@ -128,22 +133,27 @@ export class RegistrationsService {
           isNull(userRoleAssignments.revokedAt),
         ),
       )
+      .for('share')
       .limit(1);
 
     if (!grant) {
-      await this.logAudit(tx as unknown as DatabaseClient['db'], {
-        actor,
-        seasonId,
-        entityType: 'placement_season',
-        entityId: seasonId,
-        action: 'CROSS_SEASON_ACCESS_DENIED',
-        reason: 'Student lacks active season role grant inside registration transaction.',
-        requestId,
-      });
-      throw new AccessError(
-        HttpStatus.FORBIDDEN,
-        'CROSS_SEASON_ACCESS_FORBIDDEN',
-        'You do not have access to this placement season.',
+      throw new DenialWithAuditError(
+        new AccessError(
+          HttpStatus.FORBIDDEN,
+          'CROSS_SEASON_ACCESS_FORBIDDEN',
+          'You do not have access to this placement season.',
+        ),
+        {
+          seasonId,
+          actorUserId: actor.userId,
+          actingRoleContext: actor.activeRoleContext,
+          targetStudentUserId: actor.userId,
+          entityType: 'placement_season',
+          entityId: seasonId,
+          action: 'CROSS_SEASON_ACCESS_DENIED',
+          reason: 'Student lacks active season role grant inside registration transaction.',
+          requestId,
+        },
       );
     }
   }
@@ -158,9 +168,11 @@ export class RegistrationsService {
     if (restricted.length === 0) return;
 
     const { db } = this.requireDb();
-    await this.logAudit(db, {
-      actor,
+    await writeDenialAuditSafely(db, {
       seasonId,
+      actorUserId: actor.userId,
+      actingRoleContext: actor.activeRoleContext,
+      targetStudentUserId: actor.userId,
       entityType: 'season_membership',
       entityId: `${seasonId}:${actor.userId}`,
       action: 'RESTRICTED_FIELD_ATTEMPT_DENIED',
@@ -378,25 +390,27 @@ export class RegistrationsService {
     assertValidUuid(seasonId, 'INVALID_SEASON_ID', 'Invalid placement season identifier.');
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
 
-      const [season] = await tx
-        .select()
-        .from(placementSeasons)
-        .where(eq(placementSeasons.id, seasonId))
-        .limit(1);
+        const [season] = await tx
+          .select()
+          .from(placementSeasons)
+          .where(eq(placementSeasons.id, seasonId))
+          .limit(1);
 
-      if (!season) {
-        throw new AccessError(
-          HttpStatus.NOT_FOUND,
-          'SEASON_NOT_FOUND',
-          'Placement season was not found.',
-        );
-      }
+        if (!season) {
+          throw new AccessError(
+            HttpStatus.NOT_FOUND,
+            'SEASON_NOT_FOUND',
+            'Placement season was not found.',
+          );
+        }
 
-      return this.buildRegistrationView(tx as unknown as DatabaseClient['db'], actor.userId, season);
-    });
+        return this.buildRegistrationView(tx as unknown as DatabaseClient['db'], actor.userId, season);
+      }),
+    );
   }
 
   async saveDraft(
@@ -419,11 +433,12 @@ export class RegistrationsService {
     const dto = parsed.data;
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
 
-      const seasonRes = await tx.execute<typeof placementSeasons.$inferSelect>(
-        sql`SELECT * FROM "app"."placement_seasons" WHERE "id" = ${seasonId} FOR SHARE`,
+        const seasonRes = await tx.execute<typeof placementSeasons.$inferSelect>(
+          sql`SELECT * FROM "app"."placement_seasons" WHERE "id" = ${seasonId} FOR SHARE`,
       );
       const seasonRow = seasonRes.rows[0];
       if (!seasonRow) {
@@ -474,7 +489,7 @@ export class RegistrationsService {
         throw new AccessError(
           HttpStatus.CONFLICT,
           'VERSION_CONFLICT',
-          'Your draft was updated in another tab or window. Reload the latest version before saving.',
+          'Your contact or draft details were updated in another tab or by an approved correction. Reload the latest version before saving.',
         );
       }
 
@@ -510,11 +525,24 @@ export class RegistrationsService {
         });
       }
 
+      await tx.execute(
+        sql`SELECT "season_membership_id" FROM "app"."student_profiles" WHERE "season_membership_id" = ${mem.id} FOR UPDATE`,
+      );
       const [existingProfile] = await tx
-        .select({ seasonMembershipId: studentProfiles.seasonMembershipId })
+        .select({
+          seasonMembershipId: studentProfiles.seasonMembershipId,
+          personalEmail: studentProfiles.personalEmail,
+          contactNumber: studentProfiles.contactNumber,
+          contactRevision: studentProfiles.contactRevision,
+        })
         .from(studentProfiles)
         .where(eq(studentProfiles.seasonMembershipId, mem.id))
         .limit(1);
+
+      const contactChanged = existingProfile
+        ? (existingProfile.personalEmail ?? null) !== (dto.personalEmail ?? null) ||
+          (existingProfile.contactNumber ?? null) !== (dto.contactNumber ?? null)
+        : Boolean(dto.personalEmail || dto.contactNumber);
 
       if (existingProfile) {
         await tx
@@ -523,6 +551,9 @@ export class RegistrationsService {
             personalEmail: dto.personalEmail,
             contactNumber: dto.contactNumber,
             permanentAddress: dto.permanentAddress,
+            contactRevision: contactChanged
+              ? existingProfile.contactRevision + 1
+              : existingProfile.contactRevision,
             updatedAt: sql`clock_timestamp()`,
           })
           .where(eq(studentProfiles.seasonMembershipId, mem.id));
@@ -532,6 +563,7 @@ export class RegistrationsService {
           personalEmail: dto.personalEmail,
           contactNumber: dto.contactNumber,
           permanentAddress: dto.permanentAddress,
+          contactRevision: contactChanged ? 1 : 0,
           updatedAt: sql`clock_timestamp()`,
         });
       }
@@ -557,8 +589,9 @@ export class RegistrationsService {
         .from(placementSeasons)
         .where(eq(placementSeasons.id, seasonId))
         .limit(1);
-      return this.buildRegistrationView(tx as unknown as DatabaseClient['db'], actor.userId, season!);
-    });
+        return this.buildRegistrationView(tx as unknown as DatabaseClient['db'], actor.userId, season!);
+      }),
+    );
   }
 
   private async toReceiptDto(
@@ -641,11 +674,12 @@ export class RegistrationsService {
 
     const { db } = this.requireDb();
 
-    return db.transaction(async (tx) => {
-      await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
+    return runWithDenialAudit(db, () =>
+      db.transaction(async (tx) => {
+        await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
 
-      const seasonRes = await tx.execute<{ id: string; code: string; status: string }>(
-        sql`SELECT "id", "code", "status" FROM "app"."placement_seasons" WHERE "id" = ${seasonId} FOR SHARE`,
+        const seasonRes = await tx.execute<{ id: string; code: string; status: string }>(
+          sql`SELECT "id", "code", "status" FROM "app"."placement_seasons" WHERE "id" = ${seasonId} FOR SHARE`,
       );
       const seasonRow = seasonRes.rows[0];
       if (!seasonRow) {
@@ -718,14 +752,20 @@ export class RegistrationsService {
         throw new AccessError(
           HttpStatus.CONFLICT,
           'VERSION_CONFLICT',
-          'Your registration draft changed in another tab or window. Reload and review before submitting.',
+          'Your contact or registration details changed in another tab or by an approved correction. Reload and review before submitting.',
         );
       }
 
+      await tx.execute(
+        sql`SELECT "season_membership_id" FROM "app"."student_profiles" WHERE "season_membership_id" = ${mem.id} FOR UPDATE`,
+      );
       const [existingProfile] = await tx
         .select({
           seasonMembershipId: studentProfiles.seasonMembershipId,
           registerRevision: studentProfiles.registerRevision,
+          contactRevision: studentProfiles.contactRevision,
+          personalEmail: studentProfiles.personalEmail,
+          contactNumber: studentProfiles.contactNumber,
           bonafideStatus: studentProfiles.bonafideStatus,
           hasActiveBacklog: studentProfiles.hasActiveBacklog,
         })
@@ -828,6 +868,11 @@ export class RegistrationsService {
         });
       }
 
+      const submitContactChanged = existingProfile
+        ? (existingProfile.personalEmail ?? null) !== (dto.personalEmail ?? null) ||
+          (existingProfile.contactNumber ?? null) !== (dto.contactNumber ?? null)
+        : Boolean(dto.personalEmail || dto.contactNumber);
+
       if (existingProfile) {
         await tx
           .update(studentProfiles)
@@ -835,6 +880,9 @@ export class RegistrationsService {
             personalEmail: dto.personalEmail,
             contactNumber: dto.contactNumber,
             permanentAddress: dto.permanentAddress,
+            contactRevision: submitContactChanged
+              ? existingProfile.contactRevision + 1
+              : existingProfile.contactRevision,
             updatedAt: effectiveAt,
           })
           .where(eq(studentProfiles.seasonMembershipId, mem.id));
@@ -844,6 +892,7 @@ export class RegistrationsService {
           personalEmail: dto.personalEmail,
           contactNumber: dto.contactNumber,
           permanentAddress: dto.permanentAddress,
+          contactRevision: submitContactChanged ? 1 : 0,
           updatedAt: effectiveAt,
         });
       }
@@ -866,7 +915,8 @@ export class RegistrationsService {
         requestId,
       });
 
-      return this.toReceiptDto(tx, actor.userId, seasonId, false);
-    });
+        return this.toReceiptDto(tx, actor.userId, seasonId, false);
+      }),
+    );
   }
 }

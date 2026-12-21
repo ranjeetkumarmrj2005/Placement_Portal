@@ -4,6 +4,7 @@ import { Pool, type PoolConfig } from 'pg';
 import * as schema from './schema/index.js';
 
 export * from './schema/index.js';
+export * from './test-db-guard.js';
 export { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 
 export type PortalSchema = typeof schema;
@@ -106,12 +107,21 @@ export function buildSafePgBossConfig(
  */
 export function assertSafeLocalResetUrl(connectionString: string): void {
   const parsed = new URL(connectionString);
+  if (parsed.protocol !== 'postgresql:' && parsed.protocol !== 'postgres:') {
+    throw new Error(`SAFETY_ABORT: Unsupported protocol ${parsed.protocol}.`);
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new Error(
+      'SAFETY_ABORT: Query parameters and fragments are forbidden in local reset/seed URLs.',
+    );
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1']);
   const dbName = parsed.pathname.replace(/^\//, '');
   const allowedDbs = new Set(['placemd_dev', 'placemd_test']);
-  if (!allowedHosts.has(parsed.hostname) || !allowedDbs.has(dbName)) {
+  if (!allowedHosts.has(hostname) || parsed.port !== '5433' || !allowedDbs.has(dbName)) {
     throw new Error(
-      `SAFETY_ABORT: Refusing destructive reset on host=${parsed.hostname} db=${dbName}. Only loopback placemd_dev/placemd_test are permitted.`,
+      `SAFETY_ABORT: Refusing destructive reset on host=${hostname} port=${parsed.port || '(default)'} db=${dbName}. Only loopback port 5433 placemd_dev/placemd_test are permitted.`,
     );
   }
 }

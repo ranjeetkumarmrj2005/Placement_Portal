@@ -1,20 +1,30 @@
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
+const guardDistPath = path.resolve(pkgRoot, '../../packages/db/dist/test-db-guard.js');
 
-const requiredVars = [
-  'TEST_MIGRATOR_DATABASE_URL',
-  'TEST_APP_DATABASE_URL',
-];
-
-const missing = requiredVars.filter((k) => !process.env[k] || process.env[k].trim() === '');
-if (missing.length > 0) {
+if (!fs.existsSync(guardDistPath)) {
   console.error(
-    `[placemd/api] FAIL-CLOSED: Cannot run HTTP security tests; missing env vars: ${missing.join(', ')}`,
+    '[placemd/api] FAIL-CLOSED: packages/db/dist/test-db-guard.js missing. Build @placemd/db before running test:security.',
   );
+  process.exit(1);
+}
+
+const { assertLiveTestDatabaseIdentity, buildSecurityTestDbSpecs } = await import(
+  pathToFileURL(guardDistPath).href
+);
+
+try {
+  const verified = await assertLiveTestDatabaseIdentity(buildSecurityTestDbSpecs(process.env));
+  process.stdout.write(
+    `[placemd/api] Test DB preflight OK: db=${verified.expectedDatabase} port=${verified.expectedPort} roles=${verified.verifiedTargets.map((t) => t.usr).join(',')}\n`,
+  );
+} catch (err) {
+  console.error('[placemd/api] FAIL-CLOSED:', err instanceof Error ? err.message : String(err));
   process.exit(1);
 }
 

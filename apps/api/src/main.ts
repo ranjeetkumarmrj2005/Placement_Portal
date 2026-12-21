@@ -9,6 +9,7 @@ import {
 } from '@nestjs/platform-fastify';
 import { Logger } from 'nestjs-pino';
 import { AppModule } from './app.module.js';
+import { registerPrivateCachePolicy } from './auth/cache-policy.js';
 import { loadApiEnv } from './env.js';
 
 async function bootstrap(): Promise<void> {
@@ -37,6 +38,7 @@ async function bootstrap(): Promise<void> {
     allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Request-Id'],
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
+  registerPrivateCachePolicy(app.getHttpAdapter().getInstance());
 
   await app.listen(env.API_PORT, env.API_HOST);
   const logger = app.get(Logger);

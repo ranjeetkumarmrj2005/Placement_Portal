@@ -1,10 +1,14 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { HttpStatus, type ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { assertSafeDevAuth } from '@placemd/contracts';
+import { assertSafeDevAuth, isLoopbackHost } from '@placemd/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { loadApiEnv } from '../env.js';
 import { AccessGuard } from './access.guard.js';
 import { isPermissionAllowedForRole } from './authorization.service.js';
+import { isPrivateApiCachePath, mergeVaryWithCookie } from './cache-policy.js';
+import { writeDenialAuditSafely } from './denial-audit.js';
 import {
   validateEntraVerifiedClaimShape,
   validateGoogleVerifiedClaimShape,
@@ -133,5 +137,132 @@ describe('Task 4.1 access-control unit invariants', () => {
       status: HttpStatus.FORBIDDEN,
       code: 'MISSING_ACCESS_POLICY',
     });
+  });
+
+  it('enforces loopback-only binding & origins when ENABLE_DEV_AUTH=true (PM-01)', () => {
+    expect(isLoopbackHost('127.0.0.1')).toBe(true);
+    expect(isLoopbackHost('localhost')).toBe(true);
+    expect(isLoopbackHost('::1')).toBe(true);
+    expect(isLoopbackHost('[::1]')).toBe(true);
+    expect(isLoopbackHost('0.0.0.0')).toBe(false);
+    expect(isLoopbackHost('::')).toBe(false);
+    expect(isLoopbackHost('192.168.1.25')).toBe(false);
+    expect(isLoopbackHost('portal.nitdelhi.ac.in')).toBe(false);
+    expect(isLoopbackHost('')).toBe(false);
+
+    // Valid loopback configs accepted
+    for (const host of ['127.0.0.1', 'localhost', '::1', '[::1]']) {
+      expect(() =>
+        loadApiEnv({
+          NODE_ENV: 'development',
+          APP_MODE: 'demo',
+          ENABLE_DEV_AUTH: 'true',
+          API_HOST: host,
+          WEB_ORIGIN: 'http://127.0.0.1:5173',
+        }),
+      ).not.toThrow();
+    }
+
+    // Missing opt-in defaults strictly to false
+    expect(loadApiEnv({ NODE_ENV: 'development', APP_MODE: 'demo' }).ENABLE_DEV_AUTH).toBe(false);
+
+    // Wildcard & non-loopback bindings rejected before opening a listener
+    for (const host of ['0.0.0.0', '::', '192.168.1.10', 'example.invalid']) {
+      expect(() =>
+        loadApiEnv({
+          NODE_ENV: 'development',
+          APP_MODE: 'demo',
+          ENABLE_DEV_AUTH: 'true',
+          API_HOST: host,
+        }),
+      ).toThrow(/SECURITY_VIOLATION/);
+    }
+
+    // Non-loopback WEB_ORIGIN or ALLOWED_ORIGINS rejected when dev auth enabled
+    expect(() =>
+      loadApiEnv({
+        NODE_ENV: 'development',
+        APP_MODE: 'demo',
+        ENABLE_DEV_AUTH: 'true',
+        API_HOST: '127.0.0.1',
+        WEB_ORIGIN: 'https://portal.nitdelhi.ac.in',
+      }),
+    ).toThrow(/loopback browser origins/);
+    expect(() =>
+      loadApiEnv({
+        NODE_ENV: 'development',
+        APP_MODE: 'demo',
+        ENABLE_DEV_AUTH: 'true',
+        API_HOST: '127.0.0.1',
+        WEB_ORIGIN: 'http://127.0.0.1:5173',
+        ALLOWED_ORIGINS: 'http://127.0.0.1:5173, https://evil.invalid',
+      }),
+    ).toThrow(/loopback browser origins/);
+
+    // Production with dev auth rejected
+    expect(() =>
+      loadApiEnv({
+        NODE_ENV: 'production',
+        APP_MODE: 'production',
+        ENABLE_DEV_AUTH: 'true',
+        API_HOST: '127.0.0.1',
+        COOKIE_SECURE: 'true',
+        SESSION_CSRF_SECRET: 's'.repeat(40),
+      }),
+    ).toThrow(/SECURITY_VIOLATION/);
+
+    // Vite dev server config enforces loopback host, allowedHosts, and proxy guard
+    const viteCfg = fs.readFileSync(
+      path.resolve(process.cwd(), '../web/vite.config.ts'),
+      'utf8',
+    );
+    expect(viteCfg).toContain("host: '127.0.0.1'");
+    expect(viteCfg).toContain("allowedHosts: ['127.0.0.1', 'localhost']");
+    expect(viteCfg).toContain('assertLoopbackDevProxyTarget');
+  });
+
+  it('merges Vary: Cookie cleanly & scopes private no-store policy to API routes (PM-02)', () => {
+    expect(isPrivateApiCachePath('/api/auth/session')).toBe(true);
+    expect(isPrivateApiCachePath('/api/admin/audit-events?limit=20')).toBe(true);
+    expect(isPrivateApiCachePath('/api/records/seasons/abc/me')).toBe(true);
+    expect(isPrivateApiCachePath('/api/access/drives/123')).toBe(true);
+    expect(isPrivateApiCachePath('/api/health/live')).toBe(false);
+    expect(isPrivateApiCachePath('/api/health/ready')).toBe(false);
+    expect(isPrivateApiCachePath('/api/auth/oidc/status')).toBe(false);
+    expect(isPrivateApiCachePath('/assets/index-abc.js')).toBe(false);
+
+    expect(mergeVaryWithCookie(undefined)).toBe('Cookie');
+    expect(mergeVaryWithCookie('Origin')).toBe('Origin, Cookie');
+    expect(mergeVaryWithCookie('Origin, cookie')).toBe('Origin, cookie');
+    expect(mergeVaryWithCookie(['Origin', 'Accept-Encoding'])).toBe(
+      'Origin, Accept-Encoding, Cookie',
+    );
+  });
+
+  it('logs sanitized diagnostic and fails safely without throwing over denial if audit DB errors (PM-03)', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const fakeDb = {
+      insert: () => ({
+        values: vi.fn().mockRejectedValue(Object.assign(new Error('DB down secret=tok123'), { code: '08006' })),
+      }),
+    } as unknown as Parameters<typeof writeDenialAuditSafely>[0];
+
+    const ok = await writeDenialAuditSafely(fakeDb, {
+      actorUserId: '11111111-1111-4111-8111-111111111111',
+      actingRoleContext: 'STUDENT',
+      entityType: 'drive',
+      entityId: '22222222-2222-4222-8222-222222222222',
+      action: 'UNASSIGNED_DRIVE_DENIED',
+      reason: 'Denied test',
+      requestId: 'req-audit-outage-1',
+    });
+
+    expect(ok).toBe(false);
+    expect(errSpy).toHaveBeenCalledTimes(1);
+    const logged = String(errSpy.mock.calls[0]?.[0] ?? '');
+    expect(logged).toContain('AUDIT_PERSISTENCE_FAILED');
+    expect(logged).toContain('req-audit-outage-1');
+    expect(logged).not.toContain('tok123');
+    errSpy.mockRestore();
   });
 });

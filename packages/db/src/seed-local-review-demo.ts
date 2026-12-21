@@ -86,7 +86,8 @@ export async function seedLocalReviewDemoFixtures(
               eq(seasonMemberships.seasonId, season26.id),
               eq(seasonMemberships.userId, userId),
             ),
-          );
+          )
+          .for('update');
         if (!m) throw new Error(`Season membership missing for user ${userId}.`);
         return m;
       };
@@ -454,6 +455,7 @@ export async function seedLocalReviewDemoFixtures(
           id: resumeLinkVersions.id,
           versionNumber: resumeLinkVersions.versionNumber,
           resumeUrl: resumeLinkVersions.resumeUrl,
+          changeSource: resumeLinkVersions.changeSource,
         })
         .from(resumeLinkVersions)
         .where(eq(resumeLinkVersions.seasonMembershipId, s01Mem.id));
@@ -489,12 +491,19 @@ export async function seedLocalReviewDemoFixtures(
         });
         await tx
           .update(seasonMemberships)
-          .set({ currentResumeUrl: s01V2Url, updatedAt: effectiveAt })
+          .set({
+            currentResumeUrl: s01V2Url,
+            version: sql`${seasonMemberships.version} + 1`,
+            updatedAt: effectiveAt,
+          })
           .where(eq(seasonMemberships.id, s01Mem.id));
         resumesSeeded.push('S01:v1+v2:GOOGLE_DRIVE_FILE');
       } else if (
         s01Mem.currentResumeUrl === 'https://demo.invalid/resumes/s01-a.pdf' &&
-        s01ResumeVers.length === 1
+        s01ResumeVers.length === 1 &&
+        s01ResumeVers[0]?.versionNumber === 1 &&
+        s01ResumeVers[0]?.resumeUrl === 'https://demo.invalid/resumes/s01-a.pdf' &&
+        s01ResumeVers[0]?.changeSource === 'SEED_BACKFILL'
       ) {
         const s01V2Url = 'https://drive.google.com/file/d/DEMO_S01_RESUME_V2/view';
         await tx.insert(resumeLinkVersions).values({
@@ -510,7 +519,11 @@ export async function seedLocalReviewDemoFixtures(
         });
         await tx
           .update(seasonMemberships)
-          .set({ currentResumeUrl: s01V2Url, updatedAt: effectiveAt })
+          .set({
+            currentResumeUrl: s01V2Url,
+            version: sql`${seasonMemberships.version} + 1`,
+            updatedAt: effectiveAt,
+          })
           .where(eq(seasonMemberships.id, s01Mem.id));
         resumesSeeded.push('S01:v2:GOOGLE_DRIVE_FILE');
       }
@@ -606,7 +619,12 @@ export async function seedLocalReviewDemoFixtures(
       // USR-S15VF / USR-S13MT already have empty resume links for Empty State manual review!
 
       const s03ResumeVers = await tx
-        .select({ id: resumeLinkVersions.id })
+        .select({
+          id: resumeLinkVersions.id,
+          versionNumber: resumeLinkVersions.versionNumber,
+          resumeUrl: resumeLinkVersions.resumeUrl,
+          changeSource: resumeLinkVersions.changeSource,
+        })
         .from(resumeLinkVersions)
         .where(eq(resumeLinkVersions.seasonMembershipId, s03Mem.id));
       if (!s03Mem.currentResumeUrl && s03ResumeVers.length === 0) {
@@ -624,12 +642,19 @@ export async function seedLocalReviewDemoFixtures(
         });
         await tx
           .update(seasonMemberships)
-          .set({ currentResumeUrl: s03DocUrl, updatedAt: effectiveAt })
+          .set({
+            currentResumeUrl: s03DocUrl,
+            version: sql`${seasonMemberships.version} + 1`,
+            updatedAt: effectiveAt,
+          })
           .where(eq(seasonMemberships.id, s03Mem.id));
         resumesSeeded.push('S03:v1:GOOGLE_DOCS');
       } else if (
         s03Mem.currentResumeUrl === 'https://demo.invalid/resumes/s03-a.pdf' &&
-        s03ResumeVers.length === 1
+        s03ResumeVers.length === 1 &&
+        s03ResumeVers[0]?.versionNumber === 1 &&
+        s03ResumeVers[0]?.resumeUrl === 'https://demo.invalid/resumes/s03-a.pdf' &&
+        s03ResumeVers[0]?.changeSource === 'SEED_BACKFILL'
       ) {
         const s03DocUrl = 'https://docs.google.com/document/d/DEMO_S03_RESUME_DOC/edit';
         await tx.insert(resumeLinkVersions).values({
@@ -645,13 +670,22 @@ export async function seedLocalReviewDemoFixtures(
         });
         await tx
           .update(seasonMemberships)
-          .set({ currentResumeUrl: s03DocUrl, updatedAt: effectiveAt })
+          .set({
+            currentResumeUrl: s03DocUrl,
+            version: sql`${seasonMemberships.version} + 1`,
+            updatedAt: effectiveAt,
+          })
           .where(eq(seasonMemberships.id, s03Mem.id));
         resumesSeeded.push('S03:v2:GOOGLE_DOCS');
       }
 
       const s04ResumeVers = await tx
-        .select({ id: resumeLinkVersions.id })
+        .select({
+          id: resumeLinkVersions.id,
+          versionNumber: resumeLinkVersions.versionNumber,
+          resumeUrl: resumeLinkVersions.resumeUrl,
+          changeSource: resumeLinkVersions.changeSource,
+        })
         .from(resumeLinkVersions)
         .where(eq(resumeLinkVersions.seasonMembershipId, s04Mem.id));
       if (!s04Mem.currentResumeUrl && s04ResumeVers.length === 0) {
@@ -669,12 +703,19 @@ export async function seedLocalReviewDemoFixtures(
         });
         await tx
           .update(seasonMemberships)
-          .set({ currentResumeUrl: s04FolderUrl, updatedAt: effectiveAt })
+          .set({
+            currentResumeUrl: s04FolderUrl,
+            version: sql`${seasonMemberships.version} + 1`,
+            updatedAt: effectiveAt,
+          })
           .where(eq(seasonMemberships.id, s04Mem.id));
         resumesSeeded.push('S04:v1:GOOGLE_DRIVE_FOLDER');
       } else if (
         s04Mem.currentResumeUrl === 'https://demo.invalid/resumes/s04-a.pdf' &&
-        s04ResumeVers.length === 1
+        s04ResumeVers.length === 1 &&
+        s04ResumeVers[0]?.versionNumber === 1 &&
+        s04ResumeVers[0]?.resumeUrl === 'https://demo.invalid/resumes/s04-a.pdf' &&
+        s04ResumeVers[0]?.changeSource === 'SEED_BACKFILL'
       ) {
         const s04FolderUrl = 'https://drive.google.com/drive/folders/DEMO_S04_RESUME_FOLDER';
         await tx.insert(resumeLinkVersions).values({
@@ -690,7 +731,11 @@ export async function seedLocalReviewDemoFixtures(
         });
         await tx
           .update(seasonMemberships)
-          .set({ currentResumeUrl: s04FolderUrl, updatedAt: effectiveAt })
+          .set({
+            currentResumeUrl: s04FolderUrl,
+            version: sql`${seasonMemberships.version} + 1`,
+            updatedAt: effectiveAt,
+          })
           .where(eq(seasonMemberships.id, s04Mem.id));
         resumesSeeded.push('S04:v2:GOOGLE_DRIVE_FOLDER');
       }
