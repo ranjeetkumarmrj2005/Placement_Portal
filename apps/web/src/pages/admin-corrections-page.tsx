@@ -6,16 +6,10 @@ import {
   type ReviewerCorrectionItem,
   type SessionResponse,
 } from '@placemd/contracts';
-import {
-  ClipboardList,
-  ExternalLink,
-  RefreshCw,
-  Search,
-  ShieldAlert,
-} from 'lucide-react';
+import { ExternalLink, RefreshCw, Search, ShieldAlert } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSignOut } from '../components/auth/use-sign-out.js';
-import { PortalShell, type NavItem } from '../components/layout/portal-shell.js';
+import { ADMIN_NAV, handleAdminNav } from '../components/drives/drive-display.js';
 import { Badge } from '../components/ui/badge.js';
 import { Button } from '../components/ui/button.js';
 import { Checkbox } from '../components/ui/checkbox.js';
@@ -36,9 +30,7 @@ import { ApiClientError, portalApi, StaleAuthResponseError } from '../lib/api.js
 import { getClientAuthEpoch } from '../lib/auth-sync.js';
 import { cn } from '../lib/utils.js';
 
-const ADMIN_NAV: NavItem[] = [
-  { id: 'corrections', label: 'Record Corrections', shortLabel: 'Reviews', icon: ClipboardList },
-];
+import { PortalShell } from '../components/layout/portal-shell.js';
 
 const IST_DATE_TIME = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
@@ -676,7 +668,7 @@ export function AdminCorrectionsPage() {
       userSubtitle={session?.user.institutionalEmail ?? 'Authorized Reviewer'}
       navItems={ADMIN_NAV}
       activeNavId="corrections"
-      onSelectNav={() => undefined}
+      onSelectNav={handleAdminNav}
       onSignOut={session ? () => void startSignOut() : undefined}
       signOutState={signOutState}
       onRetrySignOut={() => void retrySignOut()}

@@ -38,6 +38,7 @@ const result = spawnSync(
     'src/registrations/registration-http.integration.test.ts',
     'src/records/records-http.integration.test.ts',
     'src/resumes/resumes-http.integration.test.ts',
+    'src/drives/drives-http.integration.test.ts',
   ],
   {
     cwd: pkgRoot,

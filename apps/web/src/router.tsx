@@ -7,6 +7,8 @@ import {
 import { lazy, Suspense } from 'react';
 import { LoadingState } from './components/ui/states.js';
 import { AdminCorrectionsPage } from './pages/admin-corrections-page.js';
+import { DriveWorkspacePage } from './pages/drive-workspace-page.js';
+import { DrivesDirectoryPage } from './pages/drives-directory-page.js';
 import { LoginPage } from './pages/login-page.js';
 import { NotFoundPage } from './pages/not-found-page.js';
 import { StudentRecordsPage } from './pages/student-records-page.js';
@@ -52,6 +54,36 @@ const adminCorrectionsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/admin/corrections',
   component: AdminCorrectionsPage,
+});
+
+const coordinatorDrivesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/coordinator/drives',
+  component: DrivesDirectoryPage,
+});
+
+const coordinatorDriveDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/coordinator/drives/$driveId',
+  component: () => {
+    const { driveId } = coordinatorDriveDetailRoute.useParams();
+    return <DriveWorkspacePage driveId={driveId} />;
+  },
+});
+
+const adminDrivesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/admin/drives',
+  component: DrivesDirectoryPage,
+});
+
+const adminDriveDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/admin/drives/$driveId',
+  component: () => {
+    const { driveId } = adminDriveDetailRoute.useParams();
+    return <DriveWorkspacePage driveId={driveId} />;
+  },
 });
 
 // Developer-only routes — excluded completely from production builds!
@@ -114,6 +146,10 @@ const routeTree = rootRoute.addChildren([
   studentRecordsRoute,
   studentResumesRoute,
   adminCorrectionsRoute,
+  coordinatorDrivesRoute,
+  coordinatorDriveDetailRoute,
+  adminDrivesRoute,
+  adminDriveDetailRoute,
   ...devRoutes,
 ]);
 

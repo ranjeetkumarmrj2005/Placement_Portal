@@ -1,16 +1,28 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertSafeAppMode, type AppMode, type NodeEnv } from '@placemd/contracts';
 import { and, eq, sql } from 'drizzle-orm';
 import { assertSafeLocalResetUrl, createDatabaseClient } from './index.js';
+import { buildSyntheticPdfBuffer } from './synthetic-pdf.js';
 import {
   academicCorrectionRequests,
   academicSemesterRecords,
   applications,
   applicationVersions,
   auditEvents,
+  driveAssignments,
+  driveDocumentRoles,
+  driveDocuments,
+  driveDocumentVersions,
+  driveRoleDeadlineHistory,
+  driveRoleRevisions,
   driveRoles,
+  drives,
+  externalIdentities,
+  logicalNotifications,
+  notificationBatches,
   placementSeasons,
   resumeLinkVersions,
   rosterEntries,
@@ -18,6 +30,7 @@ import {
   rosterRevisions,
   seasonMemberships,
   studentProfiles,
+  userRoleAssignments,
   users,
   verifiedOffers,
   writebackRecords,
@@ -54,6 +67,7 @@ export async function seedLocalReviewDemoFixtures(
   correctionsInserted: string[];
   resumesSeeded: string[];
   s01AppSnapshotSeeded: boolean;
+  task51DrivesSeeded: string[];
 }> {
   assertSafeAppMode(options.nodeEnv, options.appMode);
   if (options.appMode !== 'demo') {
@@ -93,10 +107,13 @@ export async function seedLocalReviewDemoFixtures(
       };
 
       const adm01 = await loadUser('USR-ADM01');
+      const coord02 = await loadUser('USR-C02');
       const s01 = await loadUser('USR-S01');
       const s02 = await loadUser('USR-S02');
       const s03 = await loadUser('USR-S03');
       const s04 = await loadUser('USR-S04');
+      const s11 = await loadUser('USR-S11');
+      const s11Mem = await loadMember(s11.id);
 
       const s01Mem = await loadMember(s01.id);
       const s02Mem = await loadMember(s02.id);
@@ -743,6 +760,801 @@ export async function seedLocalReviewDemoFixtures(
         resumesSeeded.push('S04:v2:GOOGLE_DRIVE_FOLDER');
       }
 
+      // 9. Task 5.1 additive synthetic drives, historical season & inactive coordinator attribution
+      const task51DrivesSeeded: string[] = [];
+
+      // 9a. Archived historical season 2025-26
+      await tx
+        .insert(placementSeasons)
+        .values({
+          code: '2025-26',
+          name: 'Academic Season 2025-26 (Historical Demo)',
+          status: 'ARCHIVED',
+          startsAt: new Date('2025-07-01T00:00:00.000Z'),
+          endsAt: new Date('2026-06-30T23:59:59.000Z'),
+        })
+        .onConflictDoNothing({ target: placementSeasons.code });
+      const [season25] = await tx
+        .select()
+        .from(placementSeasons)
+        .where(eq(placementSeasons.code, '2025-26'));
+
+      // 9b. Second active coordinator (USR-C03) for legacy VIEW_ONLY & unassigned cross-drive review
+      await tx
+        .insert(users)
+        .values({
+          canonicalCode: 'USR-C03',
+          fullName: 'C03 Demo Coordinator',
+          institutionalEmail: 'coord03@demo.invalid',
+          isSyntheticDemo: true,
+          status: 'ACTIVE',
+        })
+        .onConflictDoNothing({ target: users.canonicalCode });
+      const c03 = await loadUser('USR-C03');
+      await tx
+        .insert(externalIdentities)
+        .values({
+          userId: c03.id,
+          idpIssuer: 'https://demo-idp.invalid',
+          idpSubject: 'sso-sub-c03',
+          hostedDomain: 'demo.invalid',
+          emailVerified: true,
+          boundByUserId: adm01.id,
+        })
+        .onConflictDoNothing();
+      await tx
+        .insert(userRoleAssignments)
+        .values({
+          userId: c03.id,
+          seasonId: season26.id,
+          role: 'COORDINATOR',
+          canCreateDrives: true,
+          assignedByUserId: adm01.id,
+        })
+        .onConflictDoNothing();
+
+      // 9b-ii. Equal co-manager coordinator (USR-C04) sharing FULL_COORDINATOR access on Horizon Labs
+      // (Preserves USR-C03's legacy VIEW_ONLY row untouched for negative authorization testing.)
+      await tx
+        .insert(users)
+        .values({
+          canonicalCode: 'USR-C04',
+          fullName: 'C04 Demo Co-Coordinator',
+          institutionalEmail: 'coord04@demo.invalid',
+          isSyntheticDemo: true,
+          status: 'ACTIVE',
+        })
+        .onConflictDoNothing({ target: users.canonicalCode });
+      const c04 = await loadUser('USR-C04');
+      await tx
+        .insert(externalIdentities)
+        .values({
+          userId: c04.id,
+          idpIssuer: 'https://demo-idp.invalid',
+          idpSubject: 'sso-sub-c04',
+          hostedDomain: 'demo.invalid',
+          emailVerified: true,
+          boundByUserId: adm01.id,
+        })
+        .onConflictDoNothing();
+      await tx
+        .insert(userRoleAssignments)
+        .values({
+          userId: c04.id,
+          seasonId: season26.id,
+          role: 'COORDINATOR',
+          canCreateDrives: true,
+          assignedByUserId: adm01.id,
+        })
+        .onConflictDoNothing();
+
+      // 9c. Deactivated former coordinator (USR-C09HIST) preserving historical attribution
+      await tx
+        .insert(users)
+        .values({
+          canonicalCode: 'USR-C09HIST',
+          fullName: 'C09 Former Coordinator',
+          institutionalEmail: 'coord09-former@demo.invalid',
+          isSyntheticDemo: true,
+          status: 'DEACTIVATED',
+        })
+        .onConflictDoNothing({ target: users.canonicalCode });
+      const c09 = await loadUser('USR-C09HIST');
+      if (season25) {
+        const existingC09Grant = await tx
+          .select({ id: userRoleAssignments.id })
+          .from(userRoleAssignments)
+          .where(
+            and(
+              eq(userRoleAssignments.userId, c09.id),
+              eq(userRoleAssignments.seasonId, season25.id),
+              eq(userRoleAssignments.role, 'COORDINATOR'),
+            ),
+          )
+          .limit(1);
+        if (existingC09Grant.length === 0) {
+          await tx.insert(userRoleAssignments).values({
+            userId: c09.id,
+            seasonId: season25.id,
+            role: 'COORDINATOR',
+            canCreateDrives: false,
+            assignedByUserId: adm01.id,
+            revokedAt: new Date('2026-07-01T00:00:00.000Z'),
+          });
+        }
+
+        // Historical completed drive (Vertex Analytics — 2025-26)
+        const insHistDrive = await tx
+          .insert(drives)
+          .values({
+            driveCode: 'DRV-HIST-25-01',
+            seasonId: season25.id,
+            companyName: 'Vertex Analytics',
+            driveTitle: '2025-26 Campus Hiring',
+            companyWebsite: 'https://vertex-hist-demo.invalid',
+            companyDescription: 'Completed synthetic drive retained from the 2025-26 placement cycle.',
+            recruiterContactName: 'Historical Recruiter (Synthetic)',
+            recruiterContactEmail: 'recruiter@vertex-hist-demo.invalid',
+            timelineNotes: 'Completed campus interviews in January 2026.',
+            allowMultipleRoles: false,
+            status: 'PUBLISHED',
+            createdByUserId: c09.id,
+            createdAt: new Date('2026-01-05T08:00:00.000Z'),
+            updatedAt: new Date('2026-01-28T12:00:00.000Z'),
+          })
+          .onConflictDoNothing({ target: drives.driveCode })
+          .returning({ id: drives.id });
+        const [histDrive] = await tx
+          .select()
+          .from(drives)
+          .where(eq(drives.driveCode, 'DRV-HIST-25-01'));
+        if (histDrive && insHistDrive.length > 0) {
+          await tx.insert(driveAssignments).values({
+            driveId: histDrive.id,
+            userId: c09.id,
+            scope: 'FULL_COORDINATOR',
+            status: 'REVOKED',
+            assignedByUserId: adm01.id,
+            assignedAt: new Date('2026-01-05T08:05:00.000Z'),
+            revokedAt: new Date('2026-07-01T00:00:00.000Z'),
+          });
+          const [histRole] = await tx
+            .insert(driveRoles)
+            .values({
+              roleCode: 'ROLE-HIST-DA-01',
+              driveId: histDrive.id,
+              seasonId: season25.id,
+              title: 'Data Analyst',
+              description: 'Historical data analytics campus role from 2025-26.',
+              locations: ['New Delhi'],
+              workMode: 'ONSITE',
+              jobType: 'FTE',
+              ctcDisclosureStatus: 'DISCLOSED',
+              annualCtcInr: '1125000.00',
+              stipendDisclosureStatus: 'NOT_SET',
+              monthlyStipendInr: null,
+              eligibilitySummaryText: 'Recruiter-stated benchmark: B.Tech / M.Tech (historical record).',
+              cutoffAt: new Date('2026-01-25T12:30:00.000Z'),
+              deadlineRevisionNo: 1,
+              status: 'CLOSED',
+              publishedAt: new Date('2026-01-10T09:00:00.000Z'),
+              closedAt: new Date('2026-01-25T12:30:00.000Z'),
+              closeReason: 'Application window concluded after 2025-26 campus process.',
+              closedByUserId: c09.id,
+              createdAt: new Date('2026-01-05T08:10:00.000Z'),
+              updatedAt: new Date('2026-01-25T12:30:00.000Z'),
+            })
+            .returning();
+          if (histRole) {
+            await tx.insert(driveRoleDeadlineHistory).values({
+              driveRoleId: histRole.id,
+              revisionNo: 1,
+              previousCutoffAt: null,
+              newCutoffAt: new Date('2026-01-25T12:30:00.000Z'),
+              reason: 'Initial published deadline (2025-26 cycle).',
+              changedByUserId: c09.id,
+              actingRoleContext: 'COORDINATOR',
+              changedAt: new Date('2026-01-10T09:00:00.000Z'),
+            });
+            await tx.insert(driveRoleRevisions).values([
+              {
+                driveRoleId: histRole.id,
+                revisionNo: 1,
+                changeType: 'PUBLISHED',
+                changeReason: 'Published for 2025-26 season.',
+                snapshotJson: { title: histRole.title, status: 'PUBLISHED_OPEN', jobType: 'FTE', annualCtcInr: '1125000.00' },
+                changedByUserId: c09.id,
+                actingRoleContext: 'COORDINATOR',
+                changedAt: new Date('2026-01-10T09:00:00.000Z'),
+              },
+              {
+                driveRoleId: histRole.id,
+                revisionNo: 2,
+                changeType: 'CLOSED',
+                changeReason: 'Application window concluded after 2025-26 campus process.',
+                snapshotJson: { title: histRole.title, status: 'CLOSED', jobType: 'FTE', annualCtcInr: '1125000.00' },
+                changedByUserId: c09.id,
+                actingRoleContext: 'COORDINATOR',
+                changedAt: new Date('2026-01-25T12:30:00.000Z'),
+              },
+            ]);
+          }
+          await tx.insert(auditEvents).values([
+            {
+              seasonId: season25.id,
+              actorUserId: c09.id,
+              actingRoleContext: 'COORDINATOR',
+              effectiveDriveId: histDrive.id,
+              entityType: 'drive',
+              entityId: histDrive.id,
+              action: 'DRIVE_CREATED',
+              reason: 'Created 2025-26 Vertex Analytics drive.',
+              metadataRedacted: { drive_code: 'DRV-HIST-25-01' },
+              occurredAt: new Date('2026-01-05T08:00:00.000Z'),
+            },
+            {
+              seasonId: season25.id,
+              actorUserId: c09.id,
+              actingRoleContext: 'COORDINATOR',
+              effectiveDriveId: histDrive.id,
+              entityType: 'drive_role',
+              entityId: histRole?.id ?? histDrive.id,
+              action: 'DRIVE_ROLE_CLOSED',
+              reason: 'Application window concluded after 2025-26 campus process.',
+              metadataRedacted: { role_code: 'ROLE-HIST-DA-01' },
+              occurredAt: new Date('2026-01-25T12:30:00.000Z'),
+            },
+          ]);
+          task51DrivesSeeded.push('DRV-HIST-25-01');
+        }
+      }
+
+      // 9d. Future-dated multi-role drive: Horizon Labs (DRV-REV-51-MULTI)
+      // USR-C02 FULL_COORDINATOR, USR-C03 VIEW_ONLY, includes DISCLOSED FTE + INTERNSHIP_PLUS_PPO + CANCELLED role
+      const insMultiDrive = await tx
+        .insert(drives)
+        .values({
+          driveCode: 'DRV-REV-51-MULTI',
+          seasonId: season26.id,
+          companyName: 'Horizon Labs',
+          driveTitle: '2026-27 Engineering & Research Track',
+          companyWebsite: 'https://horizon-demo.invalid',
+          companyDescription: 'Synthetic product engineering company used for multi-role drive review.',
+          recruiterContactName: 'Priya Menon (Synthetic)',
+          recruiterContactEmail: 'campus@horizon-demo.invalid',
+          recruiterContactPhone: '+91-11-5550-0199',
+          supportingRefUrl: 'https://horizon-demo.invalid/jd-packet',
+          timelineNotes: 'Pre-placement talk planned for early March 2027; technical rounds mid-March.',
+          joiningDetails: 'Summer 2027 onboarding (expected joining June/July 2027).',
+          additionalInstructions: 'Students should keep their updated campus resume link ready before cutoff.',
+          allowMultipleRoles: true,
+          status: 'PUBLISHED',
+          createdByUserId: coord02.id,
+          createdAt: new Date('2026-12-18T08:00:00.000Z'),
+          updatedAt: new Date('2026-12-20T11:00:00.000Z'),
+        })
+        .onConflictDoNothing({ target: drives.driveCode })
+        .returning({ id: drives.id });
+      const [multiDrive] = await tx
+        .select()
+        .from(drives)
+        .where(eq(drives.driveCode, 'DRV-REV-51-MULTI'));
+      if (multiDrive && insMultiDrive.length > 0) {
+        await tx.insert(driveAssignments).values([
+          {
+            driveId: multiDrive.id,
+            userId: coord02.id,
+            scope: 'FULL_COORDINATOR',
+            status: 'ACTIVE',
+            assignedByUserId: adm01.id,
+            assignedAt: new Date('2026-12-18T08:05:00.000Z'),
+          },
+          {
+            driveId: multiDrive.id,
+            userId: c03.id,
+            scope: 'VIEW_ONLY',
+            status: 'ACTIVE',
+            assignedByUserId: adm01.id,
+            assignedAt: new Date('2026-12-18T08:10:00.000Z'),
+          },
+        ]);
+
+        const [sweRole] = await tx
+          .insert(driveRoles)
+          .values({
+            roleCode: 'ROLE-REV-51-SWE',
+            driveId: multiDrive.id,
+            seasonId: season26.id,
+            title: 'Software Engineer — Platform',
+            description: 'Design and operate distributed backend services in a synthetic campus role.',
+            locations: ['Bengaluru', 'Noida'],
+            workMode: 'HYBRID',
+            jobType: 'FTE',
+            ctcDisclosureStatus: 'DISCLOSED',
+            annualCtcInr: '1650000.00',
+            fixedCtcInr: '1400000.00',
+            variableCtcInr: '250000.00',
+            stipendDisclosureStatus: 'NOT_SET',
+            monthlyStipendInr: null,
+            eligibilitySummaryText: 'Recruiter-stated criteria: B.Tech CSE/IT/ECE, CGPA >= 7.50, zero active backlogs.',
+            displayCriteriaJson: {
+              eligibleProgrammes: ['B_TECH'],
+              eligibleBranches: ['CSE', 'IT', 'ECE'],
+              eligibleBatches: ['2027'],
+              tenthMin: null,
+              twelfthMin: null,
+              ugCgpaMin: { value: '7.50', scale: 'CGPA_10' },
+              pgCgpaMin: null,
+              backlogPolicy: 'NO_ACTIVE_BACKLOG',
+              otherNotes: null,
+            },
+            tentativeProcessStepsJson: [
+              { title: 'Online Coding Assessment', mode: 'Online', tentativeDate: 'Early March 2027', description: null },
+              { title: 'Technical Interviews (2 rounds)', mode: 'Virtual', tentativeDate: 'Mid March 2027', description: null },
+              { title: 'Hiring Manager Discussion', mode: 'On-campus', tentativeDate: null, description: null },
+            ],
+            cutoffAt: new Date('2027-03-15T12:30:00.000Z'),
+            deadlineRevisionNo: 1,
+            status: 'PUBLISHED_OPEN',
+            publishedAt: new Date('2026-12-20T09:00:00.000Z'),
+          })
+          .returning();
+
+        const [intRole] = await tx
+          .insert(driveRoles)
+          .values({
+            roleCode: 'ROLE-REV-51-INT',
+            driveId: multiDrive.id,
+            seasonId: season26.id,
+            title: 'Research Intern + PPO',
+            description: 'Six-month applied systems internship with pre-placement offer review.',
+            locations: ['Hyderabad'],
+            workMode: 'ONSITE',
+            jobType: 'INTERNSHIP_PLUS_PPO',
+            ctcDisclosureStatus: 'UNDISCLOSED',
+            annualCtcInr: null,
+            stipendDisclosureStatus: 'DISCLOSED',
+            monthlyStipendInr: '35000.00',
+            internshipDurationMonths: 6,
+            ppoDetails: 'PPO conversion offer decided after final internship review.',
+            eligibilitySummaryText: 'Recruiter-stated criteria: B.Tech/M.Tech interested in applied systems.',
+            tentativeProcessStepsJson: [
+              { title: 'Resume Shortlisting', mode: 'Offline', tentativeDate: null, description: null },
+              { title: 'Research Interview', mode: 'Virtual', tentativeDate: 'Late March 2027', description: null },
+            ],
+            cutoffAt: new Date('2027-03-20T12:30:00.000Z'),
+            deadlineRevisionNo: 1,
+            status: 'PUBLISHED_OPEN',
+            publishedAt: new Date('2026-12-20T09:05:00.000Z'),
+          })
+          .returning();
+
+        const [opsRole] = await tx
+          .insert(driveRoles)
+          .values({
+            roleCode: 'ROLE-REV-51-OPS',
+            driveId: multiDrive.id,
+            seasonId: season26.id,
+            title: 'Operations Analyst',
+            description: 'Cancelled operations track retained to demonstrate selective role cancellation.',
+            locations: ['Gurugram'],
+            workMode: 'ONSITE',
+            jobType: 'FTE',
+            ctcDisclosureStatus: 'DISCLOSED',
+            annualCtcInr: '950000.00',
+            stipendDisclosureStatus: 'NOT_SET',
+            monthlyStipendInr: null,
+            eligibilitySummaryText: 'All eligible branches (role subsequently withdrawn by recruiter).',
+            cutoffAt: new Date('2027-03-25T12:30:00.000Z'),
+            deadlineRevisionNo: 1,
+            status: 'CANCELLED',
+            publishedAt: new Date('2026-12-18T09:00:00.000Z'),
+            cancelledAt: new Date('2026-12-20T11:00:00.000Z'),
+            cancelledByUserId: adm01.id,
+            cancellationReason: 'Hiring freeze reported by recruiter for the operations track.',
+          })
+          .returning();
+
+        for (const r of [sweRole, intRole, opsRole]) {
+          if (!r) continue;
+          await tx.insert(driveRoleDeadlineHistory).values({
+            driveRoleId: r.id,
+            revisionNo: 1,
+            previousCutoffAt: null,
+            newCutoffAt: r.cutoffAt!,
+            reason: 'Initial published application deadline.',
+            changedByUserId: coord02.id,
+            actingRoleContext: 'COORDINATOR',
+            changedAt: r.publishedAt!,
+          });
+          await tx.insert(driveRoleRevisions).values({
+            driveRoleId: r.id,
+            revisionNo: 1,
+            changeType: 'PUBLISHED',
+            changeReason: 'Published role for Task 5.1 local review.',
+            snapshotJson: { title: r.title, status: 'PUBLISHED_OPEN', jobType: r.jobType },
+            changedByUserId: coord02.id,
+            actingRoleContext: 'COORDINATOR',
+            changedAt: r.publishedAt!,
+          });
+        }
+        if (opsRole) {
+          await tx.insert(driveRoleRevisions).values({
+            driveRoleId: opsRole.id,
+            revisionNo: 2,
+            changeType: 'CANCELLED',
+            changeReason: opsRole.cancellationReason,
+            snapshotJson: { title: opsRole.title, status: 'CANCELLED', jobType: opsRole.jobType },
+            changedByUserId: adm01.id,
+            actingRoleContext: 'ADMIN',
+            changedAt: opsRole.cancelledAt!,
+          });
+
+          const [cancelBatch] = await tx
+            .insert(notificationBatches)
+            .values({
+              driveRoleId: opsRole.id,
+              batchType: 'DRIVE_CANCELLATION',
+              recipientCount: 2,
+              inAppCount: 2,
+              emailCount: 2,
+              previewTokenSha256: createHash('sha256').update('rev51-ops-cancel-batch').digest('hex'),
+              confirmedByUserId: adm01.id,
+              confirmedAt: opsRole.cancelledAt!,
+              status: 'CONFIRMED_ENQUEUED',
+              createdAt: opsRole.cancelledAt!,
+            })
+            .returning();
+          if (cancelBatch) {
+            const safeBody = 'A placement role (Horizon Labs — Operations Analyst) has been cancelled. Historical records remain preserved.';
+            const payloadHash = createHash('sha256').update(safeBody).digest('hex');
+            for (const uid of [s02.id, s03.id]) {
+              for (const channel of ['IN_APP', 'EMAIL'] as const) {
+                const idem = createHash('sha256')
+                  .update(`${opsRole.id}:DRIVE_CANCELLATION:1:${uid}:${channel}`)
+                  .digest('hex');
+                await tx
+                  .insert(logicalNotifications)
+                  .values({
+                    batchId: cancelBatch.id,
+                    businessEventId: opsRole.id,
+                    eventType: 'DRIVE_CANCELLATION',
+                    eventRevision: 1,
+                    recipientUserId: uid,
+                    channel,
+                    idempotencyKey: idem,
+                    payloadSha256: payloadHash,
+                    isGeneralAnnouncement: false,
+                    subjectTemplateKey: 'drive_cancellation_v1',
+                    safeBodyPreview: safeBody,
+                    status: channel === 'IN_APP' ? 'IN_APP_PUBLISHED' : 'PENDING_DISPATCH',
+                    createdAt: opsRole.cancelledAt!,
+                    updatedAt: opsRole.cancelledAt!,
+                  })
+                  .onConflictDoNothing({ target: logicalNotifications.idempotencyKey });
+              }
+            }
+          }
+        }
+        await tx.insert(auditEvents).values({
+          seasonId: season26.id,
+          actorUserId: coord02.id,
+          actingRoleContext: 'COORDINATOR',
+          effectiveDriveId: multiDrive.id,
+          entityType: 'drive',
+          entityId: multiDrive.id,
+          action: 'DRIVE_CREATED',
+          reason: 'Synthetic multi-role drive seeded for Task 5.1 local review.',
+          metadataRedacted: { drive_code: 'DRV-REV-51-MULTI', allow_multiple_roles: true },
+          occurredAt: new Date('2026-12-18T08:00:00.000Z'),
+        });
+        task51DrivesSeeded.push('DRV-REV-51-MULTI');
+      }
+
+      // Ensure equal co-manager USR-C04 is assigned on Horizon Labs (strictly additive; leaves USR-C03 legacy VIEW_ONLY untouched)
+      if (multiDrive) {
+        const existingC04Assign = await tx
+          .select({ id: driveAssignments.id })
+          .from(driveAssignments)
+          .where(
+            and(
+              eq(driveAssignments.driveId, multiDrive.id),
+              eq(driveAssignments.userId, c04.id),
+            ),
+          )
+          .limit(1);
+        if (existingC04Assign.length === 0) {
+          await tx.insert(driveAssignments).values({
+            driveId: multiDrive.id,
+            userId: c04.id,
+            scope: 'FULL_COORDINATOR',
+            status: 'ACTIVE',
+            assignedByUserId: coord02.id,
+            assignedAt: new Date('2026-12-21T08:00:00.000Z'),
+          });
+        }
+
+        // Seed 2 synthetic PDF JD attachments on Horizon Labs (outside public web dirs)
+        const storageRoot = path.resolve(
+          process.env.DOCUMENT_STORAGE_ROOT ||
+            path.resolve(path.dirname(__filename), '../../../local-storage/drive-documents'),
+        );
+        const existingDocs = await tx
+          .select({ id: driveDocuments.id, title: driveDocuments.title })
+          .from(driveDocuments)
+          .where(eq(driveDocuments.driveId, multiDrive.id));
+
+        const writeSeedPdf = async (
+          driveId: string,
+          docId: string,
+          buf: Buffer,
+        ): Promise<{ storageKey: string; sha256Hex: string }> => {
+          const storageKey = `${driveId}/${docId}/v1-${randomUUID()}.pdf`;
+          const target = path.resolve(storageRoot, storageKey);
+          await fs.mkdir(path.dirname(target), { recursive: true });
+          await fs.writeFile(target, buf, { mode: 0o600 });
+          const sha256Hex = createHash('sha256').update(buf).digest('hex');
+          return { storageKey, sha256Hex };
+        };
+
+        if (!existingDocs.some((d) => d.title === 'Horizon Labs — Campus Hiring Packet')) {
+          const pdf = buildSyntheticPdfBuffer(
+            'Horizon Labs - Campus Hiring Packet (Synthetic)',
+            [
+              'Drive: 2026-27 Engineering and Research Track',
+              'Applies to: All roles in this recruitment drive (Common JD)',
+              'Role 1: Software Engineer - Platform (Rs 16.5 LPA CTC, Hybrid)',
+              'Role 2: Research Intern + PPO (Rs 35,000/month stipend, 6 months)',
+              'Note: Synthetic demonstration document only. No real student or recruiter data.',
+            ],
+          );
+          const docId = randomUUID();
+          const { storageKey, sha256Hex } = await writeSeedPdf(multiDrive.id, docId, pdf.buffer);
+          await tx.insert(driveDocuments).values({
+            id: docId,
+            driveId: multiDrive.id,
+            seasonId: season26.id,
+            title: 'Horizon Labs — Campus Hiring Packet',
+            description: 'Common drive-level JD packet visible to students and coordinators.',
+            category: 'JD',
+            visibility: 'STUDENT_VISIBLE',
+            isDriveCommon: true,
+            status: 'ACTIVE',
+            activeVersionNo: 1,
+            createdByUserId: coord02.id,
+          });
+          await tx.insert(driveDocumentVersions).values({
+            documentId: docId,
+            driveId: multiDrive.id,
+            versionNo: 1,
+            originalFilename: 'Horizon-Labs-Campus-Hiring-Packet.pdf',
+            mimeType: 'application/pdf',
+            byteSize: pdf.byteSize,
+            sha256Hex,
+            storageKey,
+            changeReason: 'Initial synthetic common JD uploaded for local review.',
+            uploadedByUserId: coord02.id,
+            actingRoleContext: 'COORDINATOR',
+          });
+        }
+
+        if (!existingDocs.some((d) => d.title === 'Internal Compensation Breakdown')) {
+          const [sweExisting] = await tx
+            .select({ id: driveRoles.id })
+            .from(driveRoles)
+            .where(
+              and(
+                eq(driveRoles.driveId, multiDrive.id),
+                eq(driveRoles.roleCode, 'ROLE-REV-51-SWE'),
+              ),
+            );
+          if (sweExisting) {
+            const pdf = buildSyntheticPdfBuffer(
+              'INTERNAL ONLY - Compensation Notes (Synthetic)',
+              [
+                'CONFIDENTIAL - ASSIGNED T&P STAFF AND ADMINISTRATORS ONLY',
+                'Role: Software Engineer - Platform (Horizon Labs)',
+                'Fixed CTC: Rs 14 LPA | Variable: Rs 2.5 LPA | Total: Rs 16.5 LPA',
+                'Must return HTTP 403 to unassigned coordinators and self-participants.',
+              ],
+            );
+            const docId = randomUUID();
+            const { storageKey, sha256Hex } = await writeSeedPdf(multiDrive.id, docId, pdf.buffer);
+            await tx.insert(driveDocuments).values({
+              id: docId,
+              driveId: multiDrive.id,
+              seasonId: season26.id,
+              title: 'Internal Compensation Breakdown',
+              description: 'Confidential recruiter note restricted to assigned managers and admins.',
+              category: 'COMPENSATION_SHEET',
+              visibility: 'INTERNAL_ONLY',
+              isDriveCommon: false,
+              status: 'ACTIVE',
+              activeVersionNo: 1,
+              createdByUserId: coord02.id,
+            });
+            await tx.insert(driveDocumentVersions).values({
+              documentId: docId,
+              driveId: multiDrive.id,
+              versionNo: 1,
+              originalFilename: 'Horizon-Internal-Comp-Note.pdf',
+              mimeType: 'application/pdf',
+              byteSize: pdf.byteSize,
+              sha256Hex,
+              storageKey,
+              changeReason: 'Internal compensation reference attached for authorized staff.',
+              uploadedByUserId: coord02.id,
+              actingRoleContext: 'COORDINATOR',
+            });
+            await tx.insert(driveDocumentRoles).values({
+              driveId: multiDrive.id,
+              documentId: docId,
+              driveRoleId: sweExisting.id,
+              linkedByUserId: coord02.id,
+            });
+          }
+        }
+      }
+
+      // 9e. Undisclosed-CTC FTE drive: Solstice Systems (DRV-REV-51-UNDISC)
+      const insUndiscDrive = await tx
+        .insert(drives)
+        .values({
+          driveCode: 'DRV-REV-51-UNDISC',
+          seasonId: season26.id,
+          companyName: 'Solstice Systems',
+          driveTitle: 'Systems Graduate Hiring',
+          companyWebsite: 'https://solstice-demo.invalid',
+          companyDescription: 'Embedded & systems role demonstrating undisclosed FTE CTC manual approval advisory.',
+          recruiterContactName: 'Arjun Dev (Synthetic)',
+          recruiterContactEmail: 'talent@solstice-demo.invalid',
+          allowMultipleRoles: false,
+          status: 'PUBLISHED',
+          createdByUserId: coord02.id,
+          createdAt: new Date('2026-12-19T08:00:00.000Z'),
+          updatedAt: new Date('2026-12-20T10:00:00.000Z'),
+        })
+        .onConflictDoNothing({ target: drives.driveCode })
+        .returning({ id: drives.id });
+      const [undiscDrive] = await tx
+        .select()
+        .from(drives)
+        .where(eq(drives.driveCode, 'DRV-REV-51-UNDISC'));
+      if (undiscDrive && insUndiscDrive.length > 0) {
+        await tx.insert(driveAssignments).values({
+          driveId: undiscDrive.id,
+          userId: coord02.id,
+          scope: 'FULL_COORDINATOR',
+          status: 'ACTIVE',
+          assignedByUserId: adm01.id,
+        });
+        const [uRole] = await tx
+          .insert(driveRoles)
+          .values({
+            roleCode: 'ROLE-REV-51-UFTE',
+            driveId: undiscDrive.id,
+            seasonId: season26.id,
+            title: 'Associate Systems Engineer',
+            description: 'Full-time embedded systems role with compensation finalized after interview stage.',
+            locations: ['Pune'],
+            workMode: 'ONSITE',
+            jobType: 'FTE',
+            ctcDisclosureStatus: 'UNDISCLOSED',
+            annualCtcInr: null,
+            stipendDisclosureStatus: 'NOT_SET',
+            monthlyStipendInr: null,
+            eligibilitySummaryText: 'Recruiter-stated criteria: B.Tech ECE/CSE. Manual eligibility review required because CTC is undisclosed.',
+            cutoffAt: new Date('2027-04-05T12:30:00.000Z'),
+            deadlineRevisionNo: 1,
+            status: 'PUBLISHED_OPEN',
+            publishedAt: new Date('2026-12-20T10:00:00.000Z'),
+          })
+          .returning();
+        if (uRole) {
+          await tx.insert(driveRoleDeadlineHistory).values({
+            driveRoleId: uRole.id,
+            revisionNo: 1,
+            previousCutoffAt: null,
+            newCutoffAt: uRole.cutoffAt!,
+            reason: 'Initial published application deadline.',
+            changedByUserId: coord02.id,
+            actingRoleContext: 'COORDINATOR',
+            changedAt: uRole.publishedAt!,
+          });
+          await tx.insert(driveRoleRevisions).values({
+            driveRoleId: uRole.id,
+            revisionNo: 1,
+            changeType: 'PUBLISHED',
+            changeReason: 'Published with undisclosed FTE CTC (manual eligibility approval acknowledged).',
+            snapshotJson: { title: uRole.title, status: 'PUBLISHED_OPEN', jobType: 'FTE', ctcDisclosureStatus: 'UNDISCLOSED' },
+            changedByUserId: coord02.id,
+            actingRoleContext: 'COORDINATOR',
+            changedAt: uRole.publishedAt!,
+          });
+        }
+        task51DrivesSeeded.push('DRV-REV-51-UNDISC');
+      }
+
+      // 9f. Self-participating dual-role drive: Meridian Cloud (DRV-REV-51-SELF)
+      // USR-S11 is assigned AND listed as a candidate on ROLE-REV-51-SELF1 -> peerDataHiddenForSelfConflict = true
+      const insSelfDrive = await tx
+        .insert(drives)
+        .values({
+          driveCode: 'DRV-REV-51-SELF',
+          seasonId: season26.id,
+          companyName: 'Meridian Cloud',
+          driveTitle: 'Cloud Engineering Draft',
+          companyWebsite: 'https://meridian-demo.invalid',
+          companyDescription: 'Draft drive where dual-role coordinator S11 also participates as a candidate.',
+          recruiterContactName: 'Confidential HR Contact (Synthetic)',
+          recruiterContactEmail: 'confidential-hr@meridian-demo.invalid',
+          recruiterContactPhone: '+91-11-5550-0144',
+          allowMultipleRoles: true,
+          status: 'DRAFT',
+          createdByUserId: adm01.id,
+          createdAt: new Date('2026-12-20T07:00:00.000Z'),
+          updatedAt: new Date('2026-12-20T07:00:00.000Z'),
+        })
+        .onConflictDoNothing({ target: drives.driveCode })
+        .returning({ id: drives.id });
+      const [selfDrive] = await tx
+        .select()
+        .from(drives)
+        .where(eq(drives.driveCode, 'DRV-REV-51-SELF'));
+      if (selfDrive && insSelfDrive.length > 0) {
+        await tx.insert(driveAssignments).values({
+          driveId: selfDrive.id,
+          userId: s11.id,
+          scope: 'FULL_COORDINATOR',
+          status: 'ACTIVE',
+          assignedByUserId: adm01.id,
+        });
+        const [selfRole] = await tx
+          .insert(driveRoles)
+          .values({
+            roleCode: 'ROLE-REV-51-SELF1',
+            driveId: selfDrive.id,
+            seasonId: season26.id,
+            title: 'Cloud Infrastructure Engineer',
+            description: 'Draft infrastructure engineering role demonstrating dual-role conflict protection.',
+            locations: ['Bengaluru'],
+            workMode: 'REMOTE',
+            jobType: 'FTE',
+            ctcDisclosureStatus: 'DISCLOSED',
+            annualCtcInr: '1400000.00',
+            stipendDisclosureStatus: 'NOT_SET',
+            monthlyStipendInr: null,
+            eligibilitySummaryText: 'Recruiter-stated criteria: B.Tech CSE/IT/ECE, CGPA >= 7.50.',
+            cutoffAt: new Date('2027-04-10T12:30:00.000Z'),
+            deadlineRevisionNo: 1,
+            status: 'DRAFT',
+          })
+          .returning();
+        if (selfRole) {
+          await tx.insert(driveRoleRevisions).values({
+            driveRoleId: selfRole.id,
+            revisionNo: 1,
+            changeType: 'CREATED',
+            changeReason: 'Draft role seeded for dual-role conflict-of-interest review.',
+            snapshotJson: { title: selfRole.title, status: 'DRAFT', jobType: 'FTE', annualCtcInr: '1400000.00' },
+            changedByUserId: adm01.id,
+            actingRoleContext: 'ADMIN',
+            changedAt: new Date('2026-12-20T07:05:00.000Z'),
+          });
+          await tx
+            .insert(rosterEntries)
+            .values({
+              seasonId: season26.id,
+              driveRoleId: selfRole.id,
+              seasonMembershipId: s11Mem.id,
+              status: 'ELIGIBLE_APPROVED',
+              sourceRegisterRev: 1,
+            })
+            .onConflictDoNothing();
+        }
+        task51DrivesSeeded.push('DRV-REV-51-SELF');
+      }
+
       return {
         seasonCode: season26.code,
         offerCode,
@@ -751,6 +1563,7 @@ export async function seedLocalReviewDemoFixtures(
         correctionsInserted,
         resumesSeeded,
         s01AppSnapshotSeeded,
+        task51DrivesSeeded,
       };
     });
   } finally {

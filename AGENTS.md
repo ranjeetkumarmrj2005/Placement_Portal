@@ -46,3 +46,18 @@
   3. Safe, repeatable, non-destructive synthetic demo fixtures seeded on `placemd_dev` (never resetting existing dev data).
   4. Exact synthetic demo accounts (via DEV-only `/__dev/signin` when `ENABLE_DEV_AUTH=true` in local `demo` mode, never adding authentication bypasses) and step-by-step navigation instructions for every reviewable screen and dialog.
 - Preserve outstanding **human usability testing** (`U-01`–`U-04` and future pilot sessions) and **accessibility verification** (keyboard navigation, zoom/reflow, contrast tooling, `aria-live` announcements, and assistive-technology checks) as tracked requirements. Never claim WCAG compliance without formal verification.
+
+## 5. Standing Engineering Requirements (All Remaining Tasks)
+
+Confirmed by the project owner (22 Dec 2026) for every remaining PlaceMD task — detailed architectural boundaries, future policy-management contract, and task mapping live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9:
+
+1. **Quality over speed:** Never compromise UI/UX quality, security, reliability, or institutional credibility for reduced implementation effort or delivery speed.
+2. **Daily-use institutional product:** Design every flow for repeat daily use by NIT Delhi T&P staff and students — efficient tasks, intuitive navigation, accessibility, responsive desktop/tablet/mobile layouts, and consistent Civic Clarity+ design.
+3. **Eliminate repetitive manual work:** Prefer safe automation, reusable defaults, and preview-before-commit bulk operations (with row-level validation, self-impact guards, and idempotency) over manual one-by-one toil.
+4. **Modularity & extensibility:** Build cleanly scoped modules, reusable components/utilities, typed contracts (`packages/contracts`), and documented boundaries so features stay maintainable and discoverable.
+5. **No unnecessary hardcoding:** Externalize configurable institutional policies, thresholds, operational defaults, limits, and frequently changing settings rather than embedding magic constants across code. *(Provisional demo defaults stay labeled and isolated.)*
+6. **Future policy-management design standard:** Any future policy or configurable-settings capability must support **versioned rules**, **effective dates** (`timestamptz` / `clock_timestamp()`), **authorized exceptions**, **dry-run impact previews**, **approval controls** (incl. anti-self-approval), and **append-only audit history**.
+7. **PlaceMD–PlaceD separation:** Preserve the strict contract boundary (`EligibilityHandoffRun` / `WritebackEnvelope`). Never duplicate or introduce a conflicting placement eligibility engine inside PlaceMD.
+8. **Safe additive change:** Structure code and migrations so future developers can add features or revise one module without rewriting unrelated modules or breaking immutable historical records.
+9. **Guideline & roadmap alignment:** Keep standing requirements synchronized inside `AGENTS.md`, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9, and [MASTER_DEVELOPMENT_PLAN.md](MASTER_DEVELOPMENT_PLAN.md) (`5.2–9.4` + external PlaceD `D.1–D.4`), without creating competing trackers.
+10. **Stay inside approved scope:** Do not prematurely implement out-of-scope policy engines, future-stage modules, or redesigns of previously approved foundations.

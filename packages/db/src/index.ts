@@ -5,7 +5,8 @@ import * as schema from './schema/index.js';
 
 export * from './schema/index.js';
 export * from './test-db-guard.js';
-export { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+export * from './synthetic-pdf.js';
+export { and, asc, desc, eq, gt, gte, ilike, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
 
 export type PortalSchema = typeof schema;
 export type DatabaseClient = {

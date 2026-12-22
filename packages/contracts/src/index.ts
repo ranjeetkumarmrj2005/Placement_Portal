@@ -44,6 +44,7 @@ export * from './auth.js';
 export * from './registration.js';
 export * from './records.js';
 export * from './resumes.js';
+export * from './drives.js';
 
 export const LOG_REDACTION_PATHS: readonly string[] = [
   'req.headers.authorization',
@@ -80,4 +81,12 @@ export const LOG_REDACTION_PATHS: readonly string[] = [
   '*.idempotencyKey',
   '*.registrationIdempotencyKey',
   '*.answers',
+  '*.recruiterContactEmail',
+  '*.recruiterContactPhone',
+  '*.recruiter_contact_email',
+  '*.recruiter_contact_phone',
+  '*.supportingRefUrl',
+  '*.supporting_ref_url',
+  '*.storageKey',
+  '*.storage_key',
 ];

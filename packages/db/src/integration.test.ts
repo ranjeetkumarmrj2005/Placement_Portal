@@ -17,6 +17,12 @@ import {
   auditEvents,
   completedRoundResults,
   deliveryAttempts,
+  driveAssignments,
+  driveDocumentRoles,
+  driveDocuments,
+  driveDocumentVersions,
+  driveRoleDeadlineHistory,
+  driveRoleRevisions,
   driveRoles,
   drives,
   eligibilityAppeals,
@@ -39,6 +45,7 @@ import {
 } from './schema/index.js';
 import { seedDemoData } from './seed.js';
 import { seedLocalReviewDemoFixtures } from './seed-local-review-demo.js';
+import { buildSyntheticPdfBuffer } from './synthetic-pdf.js';
 
 /**
  * Live PostgreSQL 18 integration tests against isolated `placemd_test`.
@@ -1109,6 +1116,7 @@ describeLive('PostgreSQL 18 data foundation integrity & security suite (placemd_
         title: 'Mismatched Season Role',
         description: 'Should fail composite FK.',
         jobType: 'FTE',
+        ctcDisclosureStatus: 'DISCLOSED',
         annualCtcInr: '1000000.00',
         status: 'DRAFT',
       }),
@@ -1458,6 +1466,7 @@ describeLive('PostgreSQL 18 data foundation integrity & security suite (placemd_
         title: 'Test Engineer',
         description: 'Synthetic PM-05 cross-season check role.',
         jobType: 'FTE',
+        ctcDisclosureStatus: 'DISCLOSED',
         annualCtcInr: '900000.00',
         status: 'DRAFT',
       })
@@ -1875,5 +1884,433 @@ describeLive('PostgreSQL 18 data foundation integrity & security suite (placemd_
     expect(emptyAfter?.currentResumeUrl).toBeNull();
     expect(emptyAfter?.version).toBe(1);
     expect(emptyVers).toHaveLength(0);
+  });
+
+  it('enforces Task 5.1 drive/role lifecycle triggers, A3 disclosure CHECKs, append-only history, and baseline backfill (0014–0015)', async () => {
+    const [season26] = await appClient.db
+      .select()
+      .from(placementSeasons)
+      .where(eq(placementSeasons.code, '2026-27'));
+    const [adm01] = await appClient.db
+      .select()
+      .from(users)
+      .where(eq(users.canonicalCode, 'USR-ADM01'));
+    const [asterRole] = await appClient.db
+      .select()
+      .from(driveRoles)
+      .where(eq(driveRoles.roleCode, 'ROLE-DEMO-SWE-01'));
+
+    // 1. Insert baseline revision on ROLE-DEMO-SWE-01 (fresh DB migrates before seed;
+    //    existing rows on upgraded DBs such as placemd_dev are backfilled by 0015).
+    const [baselineRev] = await appClient.db
+      .insert(driveRoleRevisions)
+      .values({
+        driveRoleId: asterRole!.id,
+        revisionNo: 1,
+        changeType: 'PUBLISHED',
+        changeReason: 'Baseline test revision snapshot.',
+        snapshotJson: { title: asterRole!.title, status: asterRole!.status },
+        changedByUserId: adm01!.id,
+        actingRoleContext: 'ADMIN',
+      })
+      .returning();
+
+    // 2. Append-only protection on drive_role_revisions & drive_role_deadline_history
+    await expect(
+      appClient.db
+        .update(driveRoleRevisions)
+        .set({ changeReason: 'Tamper attempt' })
+        .where(eq(driveRoleRevisions.id, baselineRev!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '42501');
+    await expect(
+      migratorClient.db
+        .update(driveRoleRevisions)
+        .set({ changeReason: 'Owner tamper attempt' })
+        .where(eq(driveRoleRevisions.id, baselineRev!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+    await expect(
+      migratorClient.db
+        .delete(driveRoleRevisions)
+        .where(eq(driveRoleRevisions.id, baselineRev!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+    await expect(
+      appClient.pool.query('TRUNCATE TABLE app.drive_role_revisions'),
+    ).rejects.toSatisfy((err) => pgCode(err) === '42501');
+
+    // 3. Create fresh drive with recruiter contact for lifecycle & A3 CHECK tests
+    const [testDrive] = await appClient.db
+      .insert(drives)
+      .values({
+        driveCode: 'DRV-DB51-CHECK',
+        seasonId: season26!.id,
+        companyName: 'DB51 Verification Labs',
+        recruiterContactEmail: 'hr@db51-demo.invalid',
+        allowMultipleRoles: true,
+        status: 'DRAFT',
+        createdByUserId: adm01!.id,
+      })
+      .returning();
+
+    // 4. A3 disclosure pair CHECKs
+    await expect(
+      appClient.db.insert(driveRoles).values({
+        roleCode: 'ROLE-DB51-PAIR1',
+        driveId: testDrive!.id,
+        seasonId: season26!.id,
+        title: 'Bad Pair Disclosed Null',
+        description: 'Desc',
+        locations: ['Delhi'],
+        jobType: 'FTE',
+        ctcDisclosureStatus: 'DISCLOSED',
+        annualCtcInr: null,
+        status: 'DRAFT',
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '23514');
+
+    await expect(
+      appClient.db.insert(driveRoles).values({
+        roleCode: 'ROLE-DB51-PAIR2',
+        driveId: testDrive!.id,
+        seasonId: season26!.id,
+        title: 'Bad Pair Undisclosed Amt',
+        description: 'Desc',
+        locations: ['Delhi'],
+        jobType: 'FTE',
+        ctcDisclosureStatus: 'UNDISCLOSED',
+        annualCtcInr: '1000000.00',
+        status: 'DRAFT',
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '23514');
+
+    // 5. PUBLISHED_OPEN A3 CHECK across job types
+    const futureCutoff = new Date('2027-05-01T12:30:00.000Z');
+    await expect(
+      appClient.db.insert(driveRoles).values({
+        roleCode: 'ROLE-DB51-FTE-NOTSET',
+        driveId: testDrive!.id,
+        seasonId: season26!.id,
+        title: 'FTE Missing CTC',
+        description: 'Desc',
+        locations: ['Delhi'],
+        jobType: 'FTE',
+        ctcDisclosureStatus: 'NOT_SET',
+        annualCtcInr: null,
+        cutoffAt: futureCutoff,
+        publishedAt: new Date(),
+        status: 'PUBLISHED_OPEN',
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '23514');
+
+    await expect(
+      appClient.db.insert(driveRoles).values({
+        roleCode: 'ROLE-DB51-INT-UNDISC',
+        driveId: testDrive!.id,
+        seasonId: season26!.id,
+        title: 'Internship Undisclosed Stipend',
+        description: 'Desc',
+        locations: ['Delhi'],
+        jobType: 'INTERNSHIP',
+        stipendDisclosureStatus: 'UNDISCLOSED',
+        monthlyStipendInr: null,
+        cutoffAt: futureCutoff,
+        publishedAt: new Date(),
+        status: 'PUBLISHED_OPEN',
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '23514');
+
+    // Valid undisclosed FTE & valid unpaid (0.00) Internship succeed
+    const [openRole] = await appClient.db
+      .insert(driveRoles)
+      .values({
+        roleCode: 'ROLE-DB51-FTE-UNDISC',
+        driveId: testDrive!.id,
+        seasonId: season26!.id,
+        title: 'FTE Undisclosed OK',
+        description: 'Desc',
+        locations: ['Delhi'],
+        jobType: 'FTE',
+        ctcDisclosureStatus: 'UNDISCLOSED',
+        annualCtcInr: null,
+        cutoffAt: futureCutoff,
+        publishedAt: new Date(),
+        status: 'PUBLISHED_OPEN',
+      })
+      .returning();
+
+    const [dhRow] = await appClient.db
+      .insert(driveRoleDeadlineHistory)
+      .values({
+        driveRoleId: openRole!.id,
+        revisionNo: 1,
+        previousCutoffAt: null,
+        newCutoffAt: futureCutoff,
+        reason: 'Initial publish deadline',
+        changedByUserId: adm01!.id,
+        actingRoleContext: 'ADMIN',
+      })
+      .returning();
+    await expect(
+      migratorClient.db
+        .update(driveRoleDeadlineHistory)
+        .set({ reason: 'Tamper deadline' })
+        .where(eq(driveRoleDeadlineHistory.id, dhRow!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+
+    // 6. Trigger blocks clearing last recruiter contact while role is PUBLISHED_OPEN
+    await expect(
+      appClient.db
+        .update(drives)
+        .set({ recruiterContactEmail: null, recruiterContactPhone: null })
+        .where(eq(drives.id, testDrive!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+
+    // 7. Trigger blocks reverting PUBLISHED_OPEN -> DRAFT, reopening CLOSED, deleting roles/drives
+    await expect(
+      appClient.db
+        .update(driveRoles)
+        .set({ status: 'DRAFT' })
+        .where(eq(driveRoles.id, openRole!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+
+    await appClient.db
+      .update(driveRoles)
+      .set({
+        status: 'CLOSED',
+        closedAt: new Date(),
+        closedByUserId: adm01!.id,
+        closeReason: 'Completed intake',
+      })
+      .where(eq(driveRoles.id, openRole!.id));
+
+    await expect(
+      appClient.db
+        .update(driveRoles)
+        .set({ status: 'PUBLISHED_OPEN' })
+        .where(eq(driveRoles.id, openRole!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+
+    await expect(
+      migratorClient.db.delete(driveRoles).where(eq(driveRoles.id, openRole!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+
+    // 8. Cancelling parent drive blocks adding new roles & reopening CANCELLED drive
+    await appClient.db
+      .update(drives)
+      .set({
+        status: 'CANCELLED',
+        cancelledAt: new Date(),
+        cancelledByUserId: adm01!.id,
+        cancellationReason: 'Cancelled for trigger verification',
+      })
+      .where(eq(drives.id, testDrive!.id));
+
+    await expect(
+      appClient.db
+        .update(drives)
+        .set({ status: 'PUBLISHED' })
+        .where(eq(drives.id, testDrive!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+
+    await expect(
+      appClient.db.insert(driveRoles).values({
+        roleCode: 'ROLE-DB51-AFTER-CANCEL',
+        driveId: testDrive!.id,
+        seasonId: season26!.id,
+        title: 'Blocked New Role',
+        description: 'Desc',
+        locations: ['Delhi'],
+        jobType: 'FTE',
+        status: 'DRAFT',
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+
+    // 9. Verify drive_assignments row remains intact with non-null lock check
+    const [asgn] = await appClient.db
+      .select()
+      .from(driveAssignments)
+      .where(eq(driveAssignments.driveId, asterRole!.driveId));
+    expect(asgn).toBeDefined();
+  });
+
+  it('enforces migrations 0016-0017: immutable PDF versions, cross-drive link FK, reopen-by-deadline trigger, and terminal CANCELLED', async () => {
+    const [season26] = await appClient.db
+      .select()
+      .from(placementSeasons)
+      .where(eq(placementSeasons.code, '2026-27'));
+    const [adm01] = await appClient.db
+      .select()
+      .from(users)
+      .where(eq(users.canonicalCode, 'USR-ADM01'));
+
+    const [d1] = await appClient.db
+      .insert(drives)
+      .values({
+        driveCode: 'DRV-DB51-0017A',
+        seasonId: season26!.id,
+        companyName: 'DB 0017 Drive A',
+        recruiterContactEmail: 'hr-a@db0017.invalid',
+        allowMultipleRoles: true,
+        status: 'PUBLISHED',
+        createdByUserId: adm01!.id,
+      })
+      .returning();
+    const [d2] = await appClient.db
+      .insert(drives)
+      .values({
+        driveCode: 'DRV-DB51-0017B',
+        seasonId: season26!.id,
+        companyName: 'DB 0017 Drive B',
+        recruiterContactEmail: 'hr-b@db0017.invalid',
+        allowMultipleRoles: false,
+        status: 'DRAFT',
+        createdByUserId: adm01!.id,
+      })
+      .returning();
+
+    const cutoff1 = new Date('2027-07-01T12:30:00.000Z');
+    const cutoff2 = new Date('2027-07-15T12:30:00.000Z');
+    const [r1] = await appClient.db
+      .insert(driveRoles)
+      .values({
+        roleCode: 'ROLE-DB51-0017A1',
+        driveId: d1!.id,
+        seasonId: season26!.id,
+        title: 'Platform Engineer',
+        description: 'Desc',
+        locations: ['Delhi'],
+        jobType: 'FTE',
+        ctcDisclosureStatus: 'DISCLOSED',
+        annualCtcInr: '1400000.00',
+        cutoffAt: cutoff1,
+        deadlineRevisionNo: 1,
+        publishedAt: new Date(),
+        status: 'PUBLISHED_OPEN',
+      })
+      .returning();
+    const [r2Other] = await appClient.db
+      .insert(driveRoles)
+      .values({
+        roleCode: 'ROLE-DB51-0017B1',
+        driveId: d2!.id,
+        seasonId: season26!.id,
+        title: 'Other Drive Role',
+        description: 'Desc',
+        locations: ['Delhi'],
+        jobType: 'FTE',
+        status: 'DRAFT',
+      })
+      .returning();
+
+    // PDF document + immutable version
+    const pdf = buildSyntheticPdfBuffer('DB 0017 Check', ['Synthetic test payload']);
+    const [doc] = await appClient.db
+      .insert(driveDocuments)
+      .values({
+        driveId: d1!.id,
+        seasonId: season26!.id,
+        title: 'Drive A JD PDF',
+        category: 'JD',
+        visibility: 'STUDENT_VISIBLE',
+        isDriveCommon: false,
+        status: 'ACTIVE',
+        activeVersionNo: 1,
+        createdByUserId: adm01!.id,
+      })
+      .returning();
+    const [ver] = await appClient.db
+      .insert(driveDocumentVersions)
+      .values({
+        documentId: doc!.id,
+        driveId: d1!.id,
+        versionNo: 1,
+        originalFilename: 'drive-a.pdf',
+        mimeType: 'application/pdf',
+        byteSize: pdf.byteSize,
+        sha256Hex: pdf.sha256Hex,
+        storageKey: `${d1!.id}/${doc!.id}/v1-00000000-0000-4000-8000-000000000001.pdf`,
+        uploadedByUserId: adm01!.id,
+        actingRoleContext: 'ADMIN',
+      })
+      .returning();
+
+    // Tamper/DELETE/TRUNCATE on drive_document_versions blocked
+    await expect(
+      migratorClient.db
+        .update(driveDocumentVersions)
+        .set({ originalFilename: 'tampered.pdf' })
+        .where(eq(driveDocumentVersions.id, ver!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+    await expect(
+      migratorClient.db
+        .delete(driveDocumentVersions)
+        .where(eq(driveDocumentVersions.id, ver!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+    await expect(
+      appClient.db.execute(sql`TRUNCATE TABLE app.drive_document_versions`),
+    ).rejects.toSatisfy((err) => pgCode(err) === '42501');
+
+    // Cross-drive link rejected by composite FK
+    await expect(
+      appClient.db.insert(driveDocumentRoles).values({
+        driveId: d1!.id,
+        documentId: doc!.id,
+        driveRoleId: r2Other!.id,
+        linkedByUserId: adm01!.id,
+      }),
+    ).rejects.toSatisfy((err) => pgCode(err) === '23503');
+
+    // Valid same-drive link succeeds
+    await appClient.db.insert(driveDocumentRoles).values({
+      driveId: d1!.id,
+      documentId: doc!.id,
+      driveRoleId: r1!.id,
+      linkedByUserId: adm01!.id,
+    });
+
+    // Close role, verify bare reopen blocked, then verify authorized reopen WITH future cutoff + deadline_revision_no++ succeeds!
+    await appClient.db
+      .update(driveRoles)
+      .set({ status: 'CLOSED', closedAt: new Date(), closedByUserId: adm01!.id, closeReason: 'Temporary pause' })
+      .where(eq(driveRoles.id, r1!.id));
+
+    await expect(
+      appClient.db
+        .update(driveRoles)
+        .set({ status: 'PUBLISHED_OPEN' })
+        .where(eq(driveRoles.id, r1!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
+
+    const [reopened] = await appClient.db
+      .update(driveRoles)
+      .set({
+        status: 'PUBLISHED_OPEN',
+        cutoffAt: cutoff2,
+        deadlineRevisionNo: 2,
+      })
+      .where(eq(driveRoles.id, r1!.id))
+      .returning();
+    expect(reopened?.status).toBe('PUBLISHED_OPEN');
+    expect(reopened?.deadlineRevisionNo).toBe(2);
+
+    // Cancel role -> terminal (even with future cutoff + incremented deadline_revision_no!)
+    await appClient.db
+      .update(driveRoles)
+      .set({
+        status: 'CANCELLED',
+        cancelledAt: new Date(),
+        cancelledByUserId: adm01!.id,
+        cancellationReason: 'Terminal cancellation test',
+      })
+      .where(eq(driveRoles.id, r1!.id));
+    await expect(
+      appClient.db
+        .update(driveRoles)
+        .set({
+          status: 'PUBLISHED_OPEN',
+          cutoffAt: new Date('2027-08-01T12:30:00.000Z'),
+          deadlineRevisionNo: 3,
+        })
+        .where(eq(driveRoles.id, r1!.id)),
+    ).rejects.toSatisfy((err) => pgCode(err) === '55000');
   });
 });

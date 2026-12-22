@@ -6,6 +6,7 @@ import { createDatabaseClient, type DatabaseClient } from '@placemd/db';
 import { LoggerModule } from 'nestjs-pino';
 import { AccessGuard } from './auth/access.guard.js';
 import { AuthModule } from './auth/auth.module.js';
+import { DrivesModule } from './drives/drives.module.js';
 import { ApiExceptionFilter } from './auth/errors.js';
 import { loadApiEnv } from './env.js';
 import { HealthController } from './health.controller.js';
@@ -35,6 +36,7 @@ import { API_ENV_TOKEN, DB_CLIENT_TOKEN } from './tokens.js';
     RegistrationsModule,
     RecordsModule,
     ResumesModule,
+    DrivesModule,
   ],
   controllers: [HealthController],
   providers: [

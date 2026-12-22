@@ -46,6 +46,9 @@ test-results/
 # Private local reference data (owner-supplied, never committed)
 local-data/
 
+# Private local uploaded document storage (synthetic dev PDFs, never public/committed)
+local-storage/
+
 # Logs & OS noise
 *.log
 npm-debug.log*

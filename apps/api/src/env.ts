@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   AppModeSchema,
   assertSafeAppMode,
@@ -40,7 +42,17 @@ const ApiEnvSchema = z.object({
     (v) => (v === '' ? undefined : v),
     z.string().min(32).optional(),
   ),
+  DOCUMENT_STORAGE_ROOT: z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z.string().min(1).optional(),
+  ),
 });
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_DOCUMENT_STORAGE_ROOT = path.resolve(
+  MODULE_DIR,
+  '../../../local-storage/drive-documents',
+);
 
 export interface ApiEnv {
   NODE_ENV: z.infer<typeof NodeEnvSchema>;
@@ -56,6 +68,7 @@ export interface ApiEnv {
   cookieSecure: boolean;
   SESSION_TTL_SECONDS: number;
   sessionCsrfSecret: string;
+  documentStorageRoot: string;
 }
 
 const EPHEMERAL_DEV_CSRF_SECRET = crypto.randomBytes(32).toString('hex');
@@ -117,5 +130,8 @@ export function loadApiEnv(raw: NodeJS.ProcessEnv = process.env): ApiEnv {
     cookieSecure,
     SESSION_TTL_SECONDS: parsed.SESSION_TTL_SECONDS,
     sessionCsrfSecret: parsed.SESSION_CSRF_SECRET ?? EPHEMERAL_DEV_CSRF_SECRET,
+    documentStorageRoot: path.resolve(
+      parsed.DOCUMENT_STORAGE_ROOT ?? DEFAULT_DOCUMENT_STORAGE_ROOT,
+    ),
   };
 }

@@ -314,3 +314,46 @@ Never run `api` or `worker` as `postgres` superuser or table owner:
 - OIDC Identity Claims: Google Workspace (`sub`, `hd`, `email_verified`) https://developers.google.com/identity/openid-connect/openid-connect · Microsoft Entra ID (`iss`, `tid`, `oid`, pairwise `sub`) https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference · `openid-client` v6 https://github.com/panva/openid-client
 - Spreadsheet Packages & Advisories: `exceljs <= 4.4.0` (`CVE-2026-78209`, `CVE-2026-78207`, `CVE-2026-128338`, `CVE-2026-128343`) · `xlsx@0.18.5` (`CVE-2023-30533`, `CVE-2024-22363`) · `yauzl` (`CVE-2026-31988`, patched `3.2.1`, latest `3.4.0`) · `read-excel-file` (`9.3.29`, MIT) & `write-excel-file` (`4.1.19`, MIT) · OWASP CSV Injection https://owasp.org/www-community/attacks/CSV_Injection
 - Frontend, Testing & Logging: React 19 · Vite · Tailwind CSS v4 · Radix UI · Base UI · React Aria · `shadcn/ui` · TanStack Router / Query v5 / Table v8 · React Hook Form · Zod · Playwright · `nestjs-pino`
+
+---
+
+## 9. Standing Engineering Principles, Configurability & Future Policy-Management Boundary *(CONFIRMED 22 Dec 2026)*
+
+These standing requirements govern **all remaining PlaceMD tasks** without modifying already-approved Stage 0–4 foundations, prematurely building out-of-scope features, or duplicating PlaceD's eligibility engine.
+
+### 9.1 Architectural & Delivery Invariants
+
+1. **Quality before speed:** UI/UX polish, correctness, security, accessibility, and maintainability take precedence over delivery speed or minimal implementation effort.
+2. **Daily-use institutional UX:** Optimize screens for high-frequency T&P coordinator and student workflows (compact tables, clear status separation, responsive desktop/tablet/mobile layouts, predictable keyboard behavior, actionable empty/error states, and zero technical/policy jargon in user-facing chrome).
+3. **Automation & safe bulk workflows:** Minimize repetitive manual operations via batch/bulk actions with staged preview, exact diffs, row-level validation, conflict/self-impact checks, idempotency keys, and explicit human confirmation before consequential commits or outbound notifications.
+4. **Strict modularity & safe evolution:** Keep domain modules (`identity`, `drives`, `eligibility`, `applications`, `rounds`, `communications`, `offers`, `audit`), shared Zod contracts (`packages/contracts`), DB helpers (`packages/db`), worker processors (`apps/worker`), and reusable UI primitives (`apps/web/src/components/`) decoupled behind explicit typed interfaces so adding or evolving one workflow never forces rewrites across unrelated modules.
+5. **Externalized configuration (zero unnecessary hardcoding):** Avoid scattering magic thresholds, operational limits, or changeable institutional rules across handlers and components. Separate clearly:
+   - **Code invariants (hardcoded safely):** Security locks (anti-self-action, CSRF, private `no-store`, `clock_timestamp()` cutoff inequality, PDF magic-byte/unsafe-object checks, formula neutralization, append-only history).
+   - **Environment / deployment config:** Storage root, upload size caps, mail relay host/throttle rates, cookie security, session TTL, allowed origins/issuers.
+   - **Season- or drive-scoped portal settings (`PENDING CONFIRMATION` where tied to `Q01–Q19`):** Multi-role application policy (`Q05`), withdrawal-lock stage (`Q01`), pre-deadline amendment toggle (`Q16`), coordinator delegation scope (`Q02`/`Q13`), reminder lead-times, approved export allowlist presets (`Q03`), retention windows (`Q10`/`Q19`), and resume-link guidance (`Q14`).
+   - **PlaceD-owned eligibility rules (`D.1–D.4`, strictly outside PlaceMD):** Compensation cutoffs/multipliers, job-category upgrade matrices, active-backlog rules, offer limits, and academic thresholds.
+
+### 9.2 Future Policy-Management Design Contract *(Design Constraint Only — Not Implemented Yet)*
+
+> **Scope guard:** PlaceMD does **not** build a policy rules engine in Stages 5–8 and must never conflict with PlaceD (`D.1–D.4`). Whenever a future approved task introduces configurable portal operational settings — or integrates PlaceD policy metadata — its schema and UI **must** support all six capabilities below:
+
+| Capability | Required Design Standard |
+|---|---|
+| **1. Versioned rules / settings** | Store immutable published configuration revisions (never overwrite prior active rules in place); snapshot the exact revision ID referenced by drives, rosters, applications, notifications, or offers so historical records remain reproducible. |
+| **2. Effective dates** | Use PostgreSQL `timestamptz` (`effective_from`, optional `effective_until`) evaluated against authoritative `clock_timestamp()`, never client clocks or naive local timestamps. |
+| **3. Authorized exceptions** | Model scoped, time-bounded overrides (season / drive / role / individual) with mandatory justification, owning authority, and automatic expiry rather than ad hoc DB edits or silent bypasses. |
+| **4. Impact previews** | Compute and display read-only dry-run impacts before activation (affected open/draft drives, active rosters, students, applications, scheduled reminders, or pending notifications). |
+| **5. Approval controls** | Require explicit authorized sign-off (server-side RBAC, anti-self-approval, optimistic version checks, and review confirmation) before activating new versions or exceptions. |
+| **6. Audit history** | Append actor, acting role context, timestamp, reason, previous vs. new version reference, and redacted metadata to `app.audit_events` atomically inside the same transaction. |
+
+### 9.3 Roadmap Task Mapping (Existing 40-Task Plan + External PlaceD `D.1–D.4`)
+
+| Requirement | Primary Existing PlaceMD Tasks | External PlaceD Dependency |
+|---|---|---|
+| **Daily-use UX, accessibility & responsive quality (`#1–#2`)** | `5.2–5.4`, `6.1–6.4`, `7.1–7.4`, **`8.2`** (formal reflow/keyboard/contrast/AT audit + `U-01`–`U-04`), `8.4` | — |
+| **Automation & preview-first bulk operations (`#3`)** | **`5.2`** (bulk eligibility `.xlsx` import + deferred bulk verified academic register sync `PM-14`), **`5.4`** (targeted batch invite preview), **`6.4`** (column-allowlisted bulk `.xlsx` export), **`7.1`** (bulk round outcome import), **`7.2`** (audience-split result publication), **`7.3`** (automated reminders & reconciliation queues) | `D.4` (repeatable shadow handoff) |
+| **Modularity, extensibility & safe additive change (`#4`, `#8`)** | Every new module in **`5.2–7.4`** (isolated NestJS module + Zod contract + Drizzle migration + reusable UI components + contract/integration tests); verified end-to-end in **`8.1`**, **`8.3`** | `D.3`–`D.4` (contract-only boundary) |
+| **Externalized configurable settings — no hardcoding (`#5`)** | **`5.2`** (configurable column mapping/validation profiles), **`5.4` / `7.3`** (configurable reminder cadences, retry limits, throttle rates, template keys), **`6.2` / `6.3`** (configurable `Q16` amendment toggle & dynamic role-question schemas), **`6.4`** (configurable approved export allowlist presets), **`7.2`** (configurable `Q01` withdrawal-lock designation), **`9.1` / `9.2`** (pilot boundaries, retention windows, SMTP/OIDC provider config) | **`D.1`**, **`D.3`** (policy thresholds & upgrade rules) |
+| **Versioned rules, effective dates, exceptions, impact previews, approvals & audit (`#6`)** | **`5.2`** (versioned `roster_revisions` + preview/conflict quarantine + audit), **`5.3`** (authorized individual eligibility exceptions with audit), **`5.4`** (stale-preview lock + approval), **`6.2` / `6.3`** (versioned questions + `drive_role_revisions` foundation), **`7.1`–`7.4`** (versioned result corrections, superseding notices, impact preview, offer reconciliation), **`8.3`** (recovery/approval boundary verification), **`9.1` / `9.4`** (documented pilot policy approvals & exception review) | **`D.1`–`D.4`** (versioned placement policy table, effective dates, exceptions, reference cases) |
+| **PlaceMD–PlaceD separation (`#7`)** | **`5.2`**, **`5.3`**, **`7.4`**, **`9.3`** (consume reviewed outputs & reconcile writebacks — zero duplicated rules engine in portal) | **`D.1`–`D.4`** (independent engine workspace) |
+| **Scope discipline (`#10`)** | All remaining tasks follow `AGENTS.md` §2 single-task rule; no premature policy engine or unapproved redesigns of Stages `0–4`. | Separate PlaceD schedule |

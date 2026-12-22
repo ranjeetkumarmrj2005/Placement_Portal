@@ -144,6 +144,37 @@ export const jobTypeEnum = appSchema.enum('job_type', [
   'INTERNSHIP_PLUS_FTE',
 ]);
 
+export const workModeEnum = appSchema.enum('work_mode', [
+  'ONSITE',
+  'HYBRID',
+  'REMOTE',
+]);
+
+export const compensationDisclosureStatusEnum = appSchema.enum(
+  'compensation_disclosure_status',
+  ['NOT_SET', 'DISCLOSED', 'UNDISCLOSED'],
+);
+
+export const driveDocumentCategoryEnum = appSchema.enum(
+  'drive_document_category',
+  ['JD', 'COMPENSATION_SHEET', 'PROCESS_NOTES', 'SUPPORTING', 'OTHER'],
+);
+
+export const driveDocumentVisibilityEnum = appSchema.enum(
+  'drive_document_visibility',
+  ['STUDENT_VISIBLE', 'INTERNAL_ONLY'],
+);
+
+export const driveDocumentStatusEnum = appSchema.enum(
+  'drive_document_status',
+  ['ACTIVE', 'ARCHIVED'],
+);
+
+export const reconfirmationStatusEnum = appSchema.enum(
+  'reconfirmation_status',
+  ['NOT_REQUIRED', 'PENDING', 'CONFIRMED', 'EXPIRED'],
+);
+
 export const offerOriginEnum = appSchema.enum('offer_origin', [
   'ON_CAMPUS_CURRENT_SEASON',
   'PRE_FINAL_YEAR_PPO',

@@ -2,19 +2,39 @@ import {
   CSRF_HEADER_NAME,
   type AcknowledgeWriteback,
   type ApiError,
+  type ArchiveDriveDocumentRequest,
+  type AssignCoordinatorRequest,
+  type CancellationImpactSummary,
+  type CancelDriveOrRoleRequest,
+  type ChangeDriveRoleDeadlineRequest,
+  type CloseDriveRoleRequest,
   type CorrectionRequestItem,
+  type CreateDriveRequest,
+  type CreateDriveRoleRequest,
+  type DriveDetailView,
+  type DriveDirectoryResponse,
+  type ListDrivesQuery,
+  type PublishDriveRoleRequest,
   type RegistrationDraftSaveRequest,
   type RegistrationReceipt,
+  type ReplaceDriveDocumentMeta,
   type ResolveStaleCorrection,
   type ReviewCorrectionDecision,
   type ReviewerCorrectionItem,
+  type RevokeDriveAssignmentRequest,
   type SeasonRegistrationView,
   type SessionResponse,
+  type SetCommonDeadlineRequest,
+  type StaffOptionsResponse,
   type StudentRecordsView,
   type StudentResumesView,
   type StudentSeasonSummary,
   type SubmitCorrectionRequest,
+  type UpdateDriveDocumentRequest,
+  type UpdateDriveRequest,
+  type UpdateDriveRoleRequest,
   type UpdateResumeLinkRequest,
+  type UploadDriveDocumentMeta,
 } from '@placemd/contracts';
 import { getClientAuthEpoch, StaleAuthResponseError } from './auth-sync.js';
 
@@ -241,5 +261,282 @@ export const portalApi = {
       },
       csrfToken,
     );
+  },
+
+  listDrives(params: Partial<ListDrivesQuery> = {}): Promise<DriveDirectoryResponse> {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<DriveDirectoryResponse>(`/api/drives${suffix}`);
+  },
+
+  getStaffOptions(): Promise<StaffOptionsResponse> {
+    return requestJson<StaffOptionsResponse>('/api/drives/staff-options');
+  },
+
+  getDriveDetail(driveId: string): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(`/api/drives/${encodeURIComponent(driveId)}`);
+  },
+
+  createDrive(
+    payload: CreateDriveRequest,
+    csrfToken: string,
+  ): Promise<{ drive: DriveDetailView; idempotentReplay: boolean }> {
+    return requestJson<{ drive: DriveDetailView; idempotentReplay: boolean }>(
+      '/api/drives',
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  updateDrive(
+    driveId: string,
+    payload: UpdateDriveRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  createDriveRole(
+    driveId: string,
+    payload: CreateDriveRoleRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  updateDriveRole(
+    driveId: string,
+    roleId: string,
+    payload: UpdateDriveRoleRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  publishDriveRole(
+    driveId: string,
+    roleId: string,
+    payload: PublishDriveRoleRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/publish`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  changeDriveRoleDeadline(
+    driveId: string,
+    roleId: string,
+    payload: ChangeDriveRoleDeadlineRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/deadline`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  closeDriveRole(
+    driveId: string,
+    roleId: string,
+    payload: CloseDriveRoleRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/close`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  getDriveCancellationImpact(driveId: string): Promise<CancellationImpactSummary> {
+    return requestJson<CancellationImpactSummary>(
+      `/api/drives/${encodeURIComponent(driveId)}/cancellation-impact`,
+    );
+  },
+
+  getRoleCancellationImpact(
+    driveId: string,
+    roleId: string,
+  ): Promise<CancellationImpactSummary> {
+    return requestJson<CancellationImpactSummary>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/cancellation-impact`,
+    );
+  },
+
+  cancelDrive(
+    driveId: string,
+    payload: CancelDriveOrRoleRequest,
+    csrfToken: string,
+  ): Promise<{ drive: DriveDetailView; impact: CancellationImpactSummary }> {
+    return requestJson<{ drive: DriveDetailView; impact: CancellationImpactSummary }>(
+      `/api/drives/${encodeURIComponent(driveId)}/cancel`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  cancelDriveRole(
+    driveId: string,
+    roleId: string,
+    payload: CancelDriveOrRoleRequest,
+    csrfToken: string,
+  ): Promise<{ drive: DriveDetailView; impact: CancellationImpactSummary }> {
+    return requestJson<{ drive: DriveDetailView; impact: CancellationImpactSummary }>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/cancel`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  assignDriveCoordinator(
+    driveId: string,
+    payload: AssignCoordinatorRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/assignments`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  revokeDriveAssignment(
+    driveId: string,
+    assignmentId: string,
+    payload: RevokeDriveAssignmentRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/assignments/${encodeURIComponent(assignmentId)}/revoke`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  setCommonDriveDeadline(
+    driveId: string,
+    payload: SetCommonDeadlineRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/deadline/common`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  async uploadDriveDocument(
+    driveId: string,
+    meta: UploadDriveDocumentMeta,
+    file: File,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    const startEpoch = getClientAuthEpoch();
+    const res = await fetch(`/api/drives/${encodeURIComponent(driveId)}/documents`, {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/pdf',
+        'X-Document-Meta': encodeURIComponent(JSON.stringify(meta)),
+        [CSRF_HEADER_NAME]: csrfToken,
+      },
+      body: file,
+    });
+    if (getClientAuthEpoch() !== startEpoch) {
+      throw new StaleAuthResponseError();
+    }
+    const text = await res.text();
+    const parsed = text ? (JSON.parse(text) as unknown) : {};
+    if (!res.ok) {
+      throw new ApiClientError(res.status, parsed as Partial<ApiError>);
+    }
+    return parsed as DriveDetailView;
+  },
+
+  async replaceDriveDocument(
+    driveId: string,
+    documentId: string,
+    meta: ReplaceDriveDocumentMeta,
+    file: File,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    const startEpoch = getClientAuthEpoch();
+    const res = await fetch(
+      `/api/drives/${encodeURIComponent(driveId)}/documents/${encodeURIComponent(documentId)}/replace`,
+      {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/pdf',
+          'X-Document-Meta': encodeURIComponent(JSON.stringify(meta)),
+          [CSRF_HEADER_NAME]: csrfToken,
+        },
+        body: file,
+      },
+    );
+    if (getClientAuthEpoch() !== startEpoch) {
+      throw new StaleAuthResponseError();
+    }
+    const text = await res.text();
+    const parsed = text ? (JSON.parse(text) as unknown) : {};
+    if (!res.ok) {
+      throw new ApiClientError(res.status, parsed as Partial<ApiError>);
+    }
+    return parsed as DriveDetailView;
+  },
+
+  updateDriveDocument(
+    driveId: string,
+    documentId: string,
+    payload: UpdateDriveDocumentRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/documents/${encodeURIComponent(documentId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  archiveDriveDocument(
+    driveId: string,
+    documentId: string,
+    payload: ArchiveDriveDocumentRequest,
+    csrfToken: string,
+  ): Promise<DriveDetailView> {
+    return requestJson<DriveDetailView>(
+      `/api/drives/${encodeURIComponent(driveId)}/documents/${encodeURIComponent(documentId)}/archive`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  getDriveDocumentPreviewUrl(driveId: string, documentId: string, versionNo: number): string {
+    return `/api/drives/${encodeURIComponent(driveId)}/documents/${encodeURIComponent(documentId)}/versions/${versionNo}/preview`;
+  },
+
+  getDriveDocumentDownloadUrl(driveId: string, documentId: string, versionNo: number): string {
+    return `/api/drives/${encodeURIComponent(driveId)}/documents/${encodeURIComponent(documentId)}/versions/${versionNo}/download`;
   },
 };

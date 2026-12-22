@@ -11,8 +11,13 @@ import {
   unique,
   uuid,
 } from 'drizzle-orm/pg-core';
-import { appSchema, applicationStatusEnum, tzTimestamp } from './common.js';
-import { driveRoles, drives } from './drives.js';
+import {
+  appSchema,
+  applicationStatusEnum,
+  reconfirmationStatusEnum,
+  tzTimestamp,
+} from './common.js';
+import { driveRoleRevisions, driveRoles, drives } from './drives.js';
 import { rosterRevisions } from './eligibility.js';
 import { placementSeasons, seasonMemberships } from './identity.js';
 
@@ -108,6 +113,14 @@ export const applicationVersions = appSchema.table(
       .notNull()
       .default(sql`'{}'::jsonb`),
     // Populated from post-lock SELECT clock_timestamp() (ARCHITECTURE.md §4.1)
+    driveRoleRevisionId: uuid('drive_role_revision_id').references(
+      () => driveRoleRevisions.id,
+      { onDelete: 'restrict' },
+    ),
+    jdDocumentVersionIds: uuid('jd_document_version_ids')
+      .array()
+      .notNull()
+      .default(sql`'{}'::uuid[]`),
     submittedAt: tzTimestamp('submitted_at').notNull(),
     createdAt: tzTimestamp('created_at').notNull().default(sql`clock_timestamp()`),
   },
@@ -132,5 +145,35 @@ export const applicationVersions = appSchema.table(
       'chk_application_versions_cgpa_bounds',
       sql`${t.snapshotCgpaLatest} IS NULL OR (${t.snapshotCgpaLatest} <> 'NaN'::numeric AND ${t.snapshotCgpaLatest} BETWEEN 0.00 AND 10.00)`,
     ),
+  ],
+);
+
+/**
+ * Schema foundation for future mandatory applicant reconfirmation workflows
+ * triggered by material JD/compensation/eligibility changes (Tasks 6.2 / 7.3).
+ * Runtime reconfirmation flows are NOT implemented in Task 5.1.
+ */
+export const applicationReconfirmations = appSchema.table(
+  'application_reconfirmations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    applicationId: uuid('application_id').notNull(),
+    driveRoleId: uuid('drive_role_id').notNull(),
+    driveRoleRevisionId: uuid('drive_role_revision_id')
+      .notNull()
+      .references(() => driveRoleRevisions.id, { onDelete: 'restrict' }),
+    status: reconfirmationStatusEnum('status').notNull().default('PENDING'),
+    expiresAt: tzTimestamp('expires_at'),
+    respondedAt: tzTimestamp('responded_at'),
+    createdAt: tzTimestamp('created_at').notNull().default(sql`clock_timestamp()`),
+  },
+  (t) => [
+    unique('uq_app_reconfirm_app_rev').on(t.applicationId, t.driveRoleRevisionId),
+    foreignKey({
+      name: 'fk_app_reconfirm_role_app',
+      columns: [t.driveRoleId, t.applicationId],
+      foreignColumns: [applications.driveRoleId, applications.id],
+    }).onDelete('restrict'),
+    index('idx_app_reconfirm_status_exp').on(t.status, t.expiresAt),
   ],
 );

@@ -362,8 +362,8 @@ describe('Task 4.3 Student & Admin Academic Record Correction pages', () => {
     expect(screen.getAllByText('1 role').length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText(/role\(s\)/i)).not.toBeInTheDocument();
     expect(container.textContent ?? '').not.toMatch(/Newer Rev Exists|Reconcile Sync|writeback/i);
-    // Single-destination Admin nav hides redundant mobile bottom dock
-    expect(screen.queryByRole('navigation', { name: 'Primary mobile navigation' })).not.toBeInTheDocument();
+    // Multi-destination Admin nav (Record Corrections + Recruitment Drives) renders adaptive mobile bottom dock
+    expect(screen.getByRole('navigation', { name: 'Primary mobile navigation' })).toBeInTheDocument();
 
     await user.click(screen.getAllByRole('button', { name: 'Review' })[0]!);
     expect(await screen.findByText('Official record updated since request')).toBeInTheDocument();

@@ -1,16 +1,16 @@
 # NIT Delhi placement portal — Master development plan
 
-> **Project status** · Stage 4 completed · Midpoint verified checkpoint (`v0.4.2-midpoint-verified`, 50.0%) · 21 December 2026
+> **Project status** · Stage 5 in progress · Task `5.1` `COMPLETED` (`21/40`, 52.5% accepted) · 22 December 2026
 >
-> **Current stage** · Stage 4 — Identity and records (COMPLETED — 4/4)
+> **Current stage** · Stage 5 — Drive setup and invitations (IN PROGRESS — 1/4 accepted)
 >
-> **Active task** · None (midpoint remediation closed & independently verified; Stage 5 not started)
+> **Active task** · None (`5.2` plan awaiting owner approval; do not implement yet)
 >
-> **Next task** · 5.1 — Prepare a drive (awaiting explicit Stage 5 start approval)
+> **Next task** · Approve Task `5.2` plan — Import and review eligibility (and deferred bulk verified academic register sync)
 >
-> **Last accepted task** · 4.4 — Manage resume links (20 Dec 2026) · Midpoint remediation closure accepted (21 Dec 2026)
+> **Last accepted task** · `5.1` — Prepare a drive (22 Dec 2026) · Midpoint remediation closure accepted (21 Dec 2026)
 >
-> **Portal progress** · 20 of 40 completed (50.0%) · 5 of 10 stages completed (Stages 0–4)
+> **Portal progress** · 21 of 40 completed (52.5%) · 5 of 10 stages completed (Stages 0–4)
 >
 > **PlaceD progress** · Tracked independently in the PlaceD workspace (dependency milestones referenced in Section 14)
 >
@@ -518,6 +518,10 @@ Ranjeet owns the project and accepts milestones. Hydrogen 4 plans and implements
 
 Count only COMPLETED rows. Each stage has four portal tasks. A stage with four completed rows is complete. Start from 40 portal tasks and count PlaceD independently. If scope changes, record the decision and revise the denominator. Reopen a completed task when necessary and correct the totals. A pending decision blocks only work that depends on it.
 
+### Standing engineering requirements *(CONFIRMED 22 Dec 2026)*
+
+All remaining tasks (`5.2–9.4`, plus review/acceptance of `5.1`) follow the 10 standing engineering requirements recorded in [AGENTS.md](AGENTS.md) §5 and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9: quality over speed, daily-use institutional UX/accessibility, automation and preview-first bulk workflows, modular extensible architecture enabling safe additive changes, zero unnecessary hardcoding, future policy-management design readiness (versioned rules, effective dates, authorized exceptions, impact previews, approval controls, and append-only audit history), strict PlaceMD–PlaceD separation, and disciplined task scope without premature implementation or unapproved redesigns. Detailed mapping to existing roadmap tasks appears in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9.3.
+
 ## 9. Documentation and handover
 
 This file is the master plan and the only portal task tracker. During Task 0.2, reconcile the reviewed workflow into this file and use Sections 13–15 as the decision log, status register and next step. Avoid a competing tracker. Add supporting documents only as their content grows.
@@ -629,6 +633,10 @@ All items below (`Q01–Q19`) are **PENDING CONFIRMATION**. Items marked with a 
 | 20 Dec 2026 | Accept final Task `4.4` report & close Stage `4` (**CONFIRMED**) | Project owner | Task `4.4` and Stage `4` completed (`4/4` tasks; overall `20/40`, `50.0%`, `5/10` stages completed). Pause at midpoint checkpoint for private GitHub checkpoint & independent technical audit before Stage `5`; `Q01–Q19` (incl. `Q14`/`Q16`) and documented risks remain open. |
 | 21 Dec 2026 | Accept midpoint remediation closure & authorize local verified checkpoint `v0.4.2-midpoint-verified` (**CONFIRMED**, separate from independent verification) | Project owner (following independent GPT-6.3 Astra `RA02_FINAL_VERIFICATION.md`: `READY FOR LOCAL GIT CHECKPOINT`) | Original `15/15` confirmed midpoint findings remediated across accepted Batches `1–3`; re-audit, post-re-audit corrections, and final focused verification completed (`RA-01`, `RA-02` incl. queue-response race, `RA-03` **VERIFIED RESOLVED**; `RA-04` **VERIFIED RESOLVED** within tested scope; `RA-05` setup verified and packaged in this checkpoint; `RA-06` deferred production requirement under Tasks `8.3`/`9.2`). Local synthetic Stage `5` ready (unstarted); **production NOT READY**; `20/40` (`50.0%`), `5/10` stages completed, `Q01–Q19` pending, PlaceD separate. |
 
+| 21 Dec 2026 | Authorize Stage `5` local synthetic development & resolve Task `5.1` design decisions (`A1–A4`) (**CONFIRMED**) | Project owner | Authorized Task `5.1` on isolated synthetic data (`placemd_dev`/`placemd_test`). Decisions: **A1** implement full stack now; **A2** hide peer lists/outcomes/notices/confidential contacts for dual-role self-participants (`Q13` safety); **A3** optional `workMode`, >=1 recruiter email/phone before publish, 3-state compensation (`NOT_SET`/`UNDISCLOSED`/`DISCLOSED` incl. `0.00`) by `job_type` with manual-eligibility advisory for undisclosed FTE; **A4** omit `recruitmentCategory`, store tentative steps as informational notes. `Q01–Q19` remain `PENDING CONFIRMATION`; PlaceD separate; production **NOT READY**. |
+| 22 Dec 2026 | Adopt 10 standing engineering requirements for all remaining tasks (**CONFIRMED**) | Project owner | Recorded in [AGENTS.md](AGENTS.md) §5, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9 (incl. future policy-management contract & existing-task mapping across `5.2–9.4` + `D.1–D.4`), and Section 8 above. Documentation only — no code changes, no premature policy engine, no redesign of approved Stages `0–4`, PlaceD remains separate, `Q01–Q19` remain pending, and Task `5.1` remains `READY FOR REVIEW` (`20/40`, `50.0%`). |
+| 22 Dec 2026 | Accept Task `5.1 — Prepare a drive` & authorize local checkpoint (**CONFIRMED**) | Project owner | Accepted upon completing final 4-point verification (historical/downgraded PDF auth + confidentiality leak fix in `buildDriveDetail` hiding `INTERNAL_ONLY` audit/revision metadata and peer `existingApplicationsCount` for dual-role self-participants; reopening an actually expired `PUBLISHED_OPEN` window with an existing application; zero auto-invite/eligibility bypass on publish; full 10-endpoint COI sweep). Progress updated to **`21/40` (`52.5%`)**, Stage `5` `1/4`; local tag `v0.5.1-task-5-1-complete` (no remote push). `Q01–Q19` (incl. `Q14`), `U-01`–`U-04`, `8.2`, `RA-06`, and dev-only `GHSA-67mh-4wv8-2f99` stay open. `5.2` unstarted pending plan approval. |
+
 Record new decisions here with their basis and affected tasks. Keep earlier decisions when a later one supersedes them.
 
 ## 14. Master progress tracker
@@ -642,12 +650,12 @@ The detailed task rows below are authoritative for project progress. Update the 
 | 2 | Test workflows before coding | 4/4 | COMPLETED |
 | 3 | Technical foundation | 4/4 | COMPLETED |
 | 4 | Identity and records | 4/4 | COMPLETED |
-| 5 | Drive setup and invitations | 0/4 | NOT STARTED |
+| 5 | Drive setup and invitations | 1/4 | IN PROGRESS (`5.1` `COMPLETED`; `5.2` awaiting plan approval) |
 | 6 | Applications and export | 0/4 | NOT STARTED |
 | 7 | Rounds and offers | 0/4 | NOT STARTED |
 | 8 | Officer demonstration | 0/4 | NOT STARTED |
 | 9 | One-drive pilot | 0/4 | NOT STARTED |
-| **Portal total** | **10 stages** | **20/40** | **IN PROGRESS** |
+| **Portal total** | **10 stages** | **21/40** | **IN PROGRESS** |
 
 ### Stage 0 — Scope and decisions
 
@@ -698,7 +706,7 @@ The detailed task rows below are authoritative for project progress. Update the 
 
 | Task | Deliverable | Status | Evidence or blocker |
 |---|---|---|---|
-| `5.1` | Prepare a drive | NOT STARTED | — |
+| `5.1` | Prepare a drive | COMPLETED | Accepted 22 Dec 2026 (`21/40`, `52.5%`; Stage `5` `1/4`). Migrations `0014`–`0017` (`41` domain tables, `grants.ts` synced, `drizzle-kit` zero drift), direct PDF JD upload/replace/preview/download (`local-storage/`, `> 10 MiB` & CRLF hardening, historical/downgraded/archived `INTERNAL_ONLY` auth & zero `activity`/`roleRevisions` leak), equal `FULL_COORDINATOR` management (legacy `USR-C03` `VIEW_ONLY` preserved; `USR-C04` added), 3-way status triad, common/extended/reopened deadlines (incl. actually expired `PUBLISHED_OPEN` window preserving existing applications), zero auto-invite/eligibility bypass on publish, full COI endpoint sweep & hidden peer `existingApplicationsCount`, compact expandable UI, separated Danger Zones, scrolling `TabsList`, queued vs dispatched copy, and `application_reconfirmations` foundation. Verified: `build`/`typecheck`/`lint` (`0`), `verify:artifacts` (`54` files, `0` maps/leaks), `79/79` unit/RTL, `13/13` PG 18 integration, `35/35` HTTP security (`5/5` suites), live 14-step **Kestrel Robotics** walkthrough, and `16` inspected screenshots (`rev-01`–`rev-16`, `CONSOLE_ERRORS=[]`). Local tag `v0.5.1-task-5-1-complete`. **Open:** `Q01–Q19`, `U-01`–`U-04`, `8.2`, `RA-06`, dev-only `GHSA-67mh-4wv8-2f99`. |
 | `5.2` | Import and review eligibility | NOT STARTED | Covers eligibility roster imports/PlaceD handoff (incl. `PM-05` transactional approval/freshness/scope checks) **and** deferred bulk verified academic register sync (`PM-14`). |
 | `5.3` | Resolve eligibility requests | NOT STARTED | — |
 | `5.4` | Publish targeted invitations | NOT STARTED | — |
@@ -754,12 +762,12 @@ The detailed task rows below are authoritative for project progress. Update the 
 
 | Handover item | Current record |
 |---|---|
-| Last accepted work | **4.4 — Manage resume links** & **Stage 4 — Identity and records** (`COMPLETED`, 20 Dec 2026) · **Midpoint remediation closure** (`ACCEPTED`, 21 Dec 2026; independently verified `READY FOR LOCAL GIT CHECKPOINT`) |
-| Active work | **None — verified local midpoint checkpoint (`v0.4.2-midpoint-verified`; `20/40`, `50.0%`, `5/10` stages completed)** |
-| Next assignment | **5.1 — Prepare a drive** (do not start until explicit project owner approval) |
-| Expected output | Annotated local checkpoint `v0.4.2-midpoint-verified` on `main` (preserving `v0.4-midpoint-audit` at `57a1c7f` and `v0.4.1-midpoint-remediated` at `735d9a9`), verified via clean `git archive HEAD` snapshot. |
-| Stop point | Hold at `v0.4.2-midpoint-verified` (`20/40`, `50.0%`). Do not configure remotes, push, claim production readiness, or start Stage `5` without explicit approval. |
-| Evidence needed | Explicit owner authorization to begin Task `5.1` on isolated synthetic data. Production blockers remain tracked: `RA-06` (`8.3`/`9.2`), `Q01–Q19`, `U-01`–`U-04`, `8.2` AT/contrast audit, and dev-only `GHSA-67mh-4wv8-2f99`. |
+| Last accepted work | **5.1 — Prepare a drive** (`COMPLETED`, 22 Dec 2026; `21/40`, `52.5%`, local checkpoint `v0.5.1-task-5-1-complete`) |
+| Active work | None — **Task `5.2`** implementation plan presented for owner approval (`5.2` not started) |
+| Next assignment | Approve **5.2 — Import and review eligibility** (and deferred bulk verified academic register sync `PM-14`) implementation plan |
+| Expected output | Approved Task `5.2` scope, contracts, migration design, Excel security pipeline (`yauzl` + `read-excel-file`), and UI preview plan before coding begins. |
+| Stop point | Hold with `5.1` `COMPLETED` (`21/40`, `52.5%`) and clean local checkpoint `v0.5.1-task-5-1-complete`. Do not push remotely, begin `5.2` implementation, or claim production readiness. |
+| Evidence needed | Explicit approval of the Task `5.2` implementation plan. Open items preserved: `RA-06` (`8.3`/`9.2`), `Q01–Q19` (incl. `Q14`), `U-01`–`U-04`, `8.2` AT/contrast audit, and dev-only `GHSA-67mh-4wv8-2f99`. |
 
 ### Progress history
 
@@ -825,6 +833,10 @@ The detailed task rows below are authoritative for project progress. Update the 
 | 20 Dec 2026 | `4.4` / Stage 4 | `COMPLETED` | Accepted by Ranjeet on 20 Dec 2026; Stage `4` closed (`4/4`, overall `20/40`, `50.0%`, `5/10` stages completed). Paused at midpoint checkpoint for private GitHub checkpoint & independent technical audit before Stage `5`. |
 | 21 Dec 2026 | Midpoint Audit Batches 1–3 | `ACCEPTED` *(re-audit pending)* | All `15/15` confirmed audit findings (`PM-01`–`PM-15`, incl. empirically confirmed `PM-07`) implemented and owner-accepted across Batches 1–3 ([docs/MIDPOINT_AUDIT_REMEDIATION.md](docs/MIDPOINT_AUDIT_REMEDIATION.md)); migrations `0011`–`0013` applied (`placemd_dev` forward-upgraded cleanly); `56/56` unit/RTL, `11/11` PG 18 integration, `24/24` HTTP security/concurrency, and clean-checkout verification passed. Prepared for local checkpoint tag `v0.4.1-midpoint-remediated`; roadmap remains `20/40` (`50.0%`), Stage `5` unstarted, `Q01–Q19` pending, independent re-audit pending. |
 | 21 Dec 2026 | Midpoint Re-Audit & Final Verification | `ACCEPTED` / `READY FOR LOCAL GIT CHECKPOINT` | Independent GPT-6.3 re-audit (`91/91`), Astra verification (`100/100`), closure recheck (`105/105`, holding on `RA-02` race), and final `RA-02` verification ([RA02_FINAL_VERIFICATION.md](../PlaceMD_Closure_Recheck/RA02_FINAL_VERIFICATION.md): Edge `159.0.4402.72`, **`70/70`** clean-snapshot unit/RTL, historical `11/11` PG 18 + `29/29` HTTP preserved) lifted checkpoint hold. `RA-01`–`RA-03` **VERIFIED RESOLVED**, `RA-04` **VERIFIED RESOLVED** within tested scope, `RA-05` setup verified (packaged in `v0.4.2-midpoint-verified`), `RA-06` deferred to Tasks `8.3`/`9.2`. Local synthetic Stage `5` ready (unstarted); **production NOT READY**; `20/40` (`50.0%`), `5/10` stages completed, `Q01–Q19` pending. |
+| 21 Dec 2026 | `5.1` | `READY FOR REVIEW` | Implemented full-stack Task `5.1` (`0014`–`0015`, `grants.ts` ACLs, `drives.ts` contracts, `DrivesModule`, `DrivesDirectoryPage`, `DriveWorkspacePage`, `drive-display.ts`, additive `placemd_dev` fixtures) per owner decisions `A1–A4`. Fixed 4 real defects caught during verification (`DenialWithAuditError` arity, `seed.ts` disclosure defaults, `grants.ts` missing append-only ACLs, `displayCriteriaJson` fixture shape) + 3 visual polish items (`dev-signin` `USR-C03` label width, empty Fixed/Var `—`, self-participant assignment note). Verified: `build`/`typecheck`/`lint` (`0`), `verify:artifacts` (`54` public files, `0` maps/leaks), `78/78` unit/RTL, `12/12` PG 18 integration, `33/33` HTTP security (`5/5` suites incl. hermetic `drives-http`), `drizzle-kit` zero drift (`37` tables), and `16` inspected screenshots (`screenshots/stage-05/task-5.1/`, `CONSOLE_ERRORS=[]`). Live services left running (`3001`/`5173`/`5433`/`8025`). Progress remains `20/40` (`50.0%`) awaiting explicit acceptance. |
+| 22 Dec 2026 | `5.1` | `READY FOR REVIEW` (Review Corrections `A–I`) | Completed owner review corrections without committing/tagging or starting `5.2`: migrations `0016`–`0017` (`41` domain tables, `drizzle-kit` zero drift: `drive_documents`, append-only `drive_document_versions`, soft-unlink `drive_document_roles`, `application_reconfirmations` foundation, `CLOSED -> PUBLISHED_OPEN` reopen-by-deadline trigger while `CANCELLED` stays terminal), direct binary PDF upload/replace/preview/download in gitignored `local-storage/`, `STUDENT_VISIBLE` vs `INTERNAL_ONLY` & COI checks, equal `FULL_COORDINATOR` permissions + anti-orphan guard (legacy `USR-C03` `VIEW_ONLY` preserved; `USR-C04` added), 3-way status triad (`Aster Labs`=`Window Expired`, `Vertex Analytics`=`Completed · Archived`), compact expandable role cards, separated Danger Zones, discoverable scrolling `TabsList`, and queued vs dispatched copy. Verified: `build`/`typecheck`/`lint` (`0`), `verify:artifacts` (`54` files, `0` maps/leaks), `79/79` unit/RTL, `13/13` PG 18 integration (`placemd_test`), `34/34` HTTP security (`5/5` suites on `placemd_test`), live 14-step **Kestrel Robotics** walkthrough + concurrent `[200, 409]` race + RBAC denials on `placemd_dev`, and `16` freshly inspected screenshots (`rev-01`–`rev-16`, incl. rendered Chromium PDF viewer, `CONSOLE_ERRORS=[]`). Progress remains `20/40` (`50.0%`). |
+| 22 Dec 2026 | Standing guidelines | Recorded (`CONFIRMED`) | Incorporated 10 standing engineering requirements into [AGENTS.md](AGENTS.md) §5, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §9 (incl. future policy-management contract & mapping to existing Tasks `5.2–9.4` + external PlaceD `D.1–D.4`), and Section 8/13 above. Documentation only; zero application code changed; Task `5.1` remains `READY FOR REVIEW` (`20/40`, `50.0%`). |
+| 22 Dec 2026 | `5.1` | `COMPLETED` | Accepted after 4-point final check: patched `buildDriveDetail` confidentiality leak (`INTERNAL_ONLY` `activity` audit rows, downgraded `roleRevisions` metadata, and hidden peer `existingApplicationsCount` for dual-role self-participants), added end-to-end acceptance test (`35/35` HTTP security, `13/13` PG 18 integration, `79/79` unit/RTL, `verify:artifacts` pass) proving historical/downgraded PDF auth, `>10 MiB` + CRLF filename hardening, reopening an actually expired `PUBLISHED_OPEN` window with existing applications, zero auto-invite/eligibility bypass on publish, and 10-endpoint COI sweep. Local checkpoint `v0.5.1-task-5-1-complete` (no remote push). Progress: **`21/40` (`52.5%`)**, Stage `5` `1/4`. `5.2` awaiting plan approval. |
 
 Append a short entry whenever progress changes. When resuming, reconcile any disagreement between this file and the workspace with the project owner. Never invent a completion date, test result, commit, participant observation or approval.
 

@@ -52,6 +52,8 @@ export async function applyLeastPrivilegeGrants(pool: Pool): Promise<void> {
       'drives',
       'drive_assignments',
       'drive_roles',
+      'drive_documents',
+      'drive_document_roles',
       'drive_role_questions',
       'recruitment_rounds',
       'eligibility_handoff_runs',
@@ -59,6 +61,7 @@ export async function applyLeastPrivilegeGrants(pool: Pool): Promise<void> {
       'roster_entries',
       'eligibility_appeals',
       'applications',
+      'application_reconfirmations',
       'completed_round_results',
       'participation_decisions',
       'selections',
@@ -79,6 +82,9 @@ export async function applyLeastPrivilegeGrants(pool: Pool): Promise<void> {
       'roster_revisions',
       'roster_revision_members',
       'resume_link_versions',
+      'drive_role_deadline_history',
+      'drive_role_revisions',
+      'drive_document_versions',
     ];
     for (const tbl of appAppendOnlyTables) {
       await client.query(`GRANT SELECT, INSERT ON TABLE "app"."${tbl}" TO portal_app`);
@@ -104,6 +110,8 @@ export async function applyLeastPrivilegeGrants(pool: Pool): Promise<void> {
     await client.query(`REVOKE ALL ON FUNCTION "app"."assert_roster_revision_finalized"() FROM PUBLIC`);
     await client.query(`REVOKE ALL ON FUNCTION "app"."guard_season_membership_registration"() FROM PUBLIC`);
     await client.query(`REVOKE ALL ON FUNCTION "app"."guard_academic_correction_request"() FROM PUBLIC`);
+    await client.query(`REVOKE ALL ON FUNCTION "app"."guard_drive_lifecycle"() FROM PUBLIC`);
+    await client.query(`REVOKE ALL ON FUNCTION "app"."guard_drive_role_lifecycle"() FROM PUBLIC`);
     await client.query(`GRANT EXECUTE ON FUNCTION "app"."prevent_mutation"() TO portal_app, portal_worker`);
     await client.query(`GRANT EXECUTE ON FUNCTION "app"."prevent_self_member_action"() TO portal_app`);
     await client.query(`GRANT EXECUTE ON FUNCTION "app"."prevent_published_result_tamper"() TO portal_app`);
@@ -112,6 +120,8 @@ export async function applyLeastPrivilegeGrants(pool: Pool): Promise<void> {
     await client.query(`GRANT EXECUTE ON FUNCTION "app"."assert_roster_revision_finalized"() TO portal_app`);
     await client.query(`GRANT EXECUTE ON FUNCTION "app"."guard_season_membership_registration"() TO portal_app`);
     await client.query(`GRANT EXECUTE ON FUNCTION "app"."guard_academic_correction_request"() TO portal_app`);
+    await client.query(`GRANT EXECUTE ON FUNCTION "app"."guard_drive_lifecycle"() TO portal_app`);
+    await client.query(`GRANT EXECUTE ON FUNCTION "app"."guard_drive_role_lifecycle"() TO portal_app`);
 
     /* --------------------- portal_worker (apps/worker) --------------------- */
     // Minimal read-only columns on domain tables (zero PII profile reads, zero writes!)
@@ -124,6 +134,8 @@ export async function applyLeastPrivilegeGrants(pool: Pool): Promise<void> {
 
     /* ---------------- portal_readonly_audit (IT / oversight) --------------- */
     await client.query(`GRANT SELECT ON TABLE "app"."audit_events" TO portal_readonly_audit`);
+    await client.query(`GRANT SELECT ON TABLE "app"."drive_role_deadline_history" TO portal_readonly_audit`);
+    await client.query(`GRANT SELECT ON TABLE "app"."drive_role_revisions" TO portal_readonly_audit`);
     await client.query(`GRANT SELECT ON TABLE "app"."v_unacknowledged_writebacks" TO portal_readonly_audit`);
     await client.query(`GRANT SELECT ON TABLE "app"."v_delivery_reconciliation_queue" TO portal_readonly_audit`);
     await client.query(`GRANT SELECT ON TABLE "app"."v_roster_revision_summary" TO portal_readonly_audit`);
