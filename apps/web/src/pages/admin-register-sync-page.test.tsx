@@ -39,6 +39,7 @@ const workspace: RegisterSyncWorkspaceView = {
       status: 'OPEN',
       studentCount: 120,
       maxRegisterRevision: 3,
+      academicChangeSeq: 4,
       openCorrectionCount: 1,
     },
   ],
@@ -49,6 +50,7 @@ const workspace: RegisterSyncWorkspaceView = {
     status: 'OPEN',
     studentCount: 120,
     maxRegisterRevision: 3,
+    academicChangeSeq: 4,
     openCorrectionCount: 1,
   },
   uploadLimits: {
@@ -72,6 +74,9 @@ const workspace: RegisterSyncWorkspaceView = {
       expectedBaseRevision: 3,
       status: 'REJECTED',
       staleWarning: false,
+      externalSourceRegressed: false,
+      staleOverrideApplied: false,
+      staleOverrideReason: null,
       staleReasons: [],
       errorSummary: '1 blocking issue must be resolved before confirming this sync.',
       counts: {
@@ -89,6 +94,7 @@ const workspace: RegisterSyncWorkspaceView = {
         affectedDrivesCount: 1,
         affectedRolesCount: 1,
       },
+      appliedCounts: null,
       stagedByName: 'T&P Admin Demo',
       stagedByCode: 'USR-ADM01',
       confirmedByName: null,
@@ -103,7 +109,10 @@ const workspace: RegisterSyncWorkspaceView = {
 const preview: RegisterSyncPreviewView = {
   batch: workspace.batches[0]!,
   currentSeasonMaxRevision: 3,
+  currentSeasonAcademicChangeSeq: 4,
   isStaleRelativeToLiveRegister: false,
+  affectedDrivesChanged: false,
+  staleRowsSummary: [],
   canConfirm: false,
   confirmBlockers: ['Resolve 1 blocking issue(s) before applying.'],
   selfConflictBlocked: false,
@@ -203,5 +212,45 @@ describe('AdminRegisterSyncPage (Task 5.2b)', () => {
       await screen.findByText(/Bulk Academic Register Sync requires an active Administrator session/i),
     ).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Upload Workbook/i })).toBeNull();
+  });
+
+  it('ignores out-of-order delayed preview responses and binds UI to the latest selection (A18)', async () => {
+    const b1 = '22222222-2222-4222-8222-222222222222';
+    const b2 = '55555555-5555-4555-8555-555555555555';
+    let resolveSlow!: (res: Response) => void;
+    const slowPromise = new Promise<Response>((r) => { resolveSlow = r; });
+
+    const ws2: RegisterSyncWorkspaceView = {
+      ...workspace,
+      batches: [
+        { ...workspace.batches[0]!, id: b1, batchCode: 'RS-OLD-1111' },
+        { ...workspace.batches[0]!, id: b2, batchCode: 'RS-NEW-2222', sourceFilename: 'newer.xlsx' },
+      ],
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/auth/session')) return ok(session);
+      if (url.includes(`/batches/${b1}/preview`)) return slowPromise;
+      if (url.includes(`/batches/${b2}/preview`)) {
+        return ok({ ...preview, batch: ws2.batches[1]! });
+      }
+      return ok(ws2);
+    });
+
+    const user = userEvent.setup();
+    render(<AdminRegisterSyncPage />);
+    const inspectButtons = await screen.findAllByRole('button', { name: 'Inspect' });
+    await user.click(inspectButtons[0]!); // starts slow RS-OLD-1111 request
+    await user.click(inspectButtons[1]!); // resolves fast RS-NEW-2222 request
+
+    expect(await screen.findByText(/Sync Preview — newer\.xlsx/i)).toBeTruthy();
+
+    // Now resolve the stale older request — UI MUST stay on newer.xlsx!
+    resolveSlow(ok({ ...preview, batch: ws2.batches[0]! }));
+    await waitFor(() => {
+      expect(screen.getByText(/Sync Preview — newer\.xlsx/i)).toBeTruthy();
+      expect(screen.queryByText(/Sync Preview — sem6-update\.xlsx/i)).toBeNull();
+    });
   });
 });

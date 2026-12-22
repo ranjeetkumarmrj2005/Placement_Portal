@@ -383,4 +383,95 @@ describe('Excel security pre-flight, OOXML formula detection & template round-tr
     expect(elapsedMs).toBeLessThan(10_000);
     process.stdout.write(`[excel-security] 2,000-row worker parse completed in ${elapsedMs}ms\n`);
   });
+
+  it('rejects duplicate, aliased, formula, unsupported, and unheadered columns in both parsers (A01)', async () => {
+    const { parseAcademicRegisterWorkbookDirect } = await import('./ooxml-parser.js');
+    // Eligibility: Verdict + Eligibility Verdict (both orders)
+    for (const [h1, h2] of [
+      ['Verdict', 'Eligibility Verdict'],
+      ['Eligibility Verdict', 'Verdict'],
+      ['Roll Number', 'Roll No'],
+    ]) {
+      const buf = buildMinimalZip(
+        minimalOoxmlFiles(
+          sheetWithRows(
+            `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>${h1}</t></is></c><c r="C1" t="inlineStr"><is><t>${h2}</t></is></c></row>` +
+              `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>ELIGIBLE</t></is></c><c r="C2" t="inlineStr"><is><t>INELIGIBLE</t></is></c></row>`,
+          ),
+        ),
+      );
+      await expect(parseEligibilityWorkbookDirect(buf, DEFAULT_EXCEL_UPLOAD_LIMITS)).rejects.toMatchObject({
+        code: 'EXCEL_DUPLICATE_HEADER',
+      });
+    }
+
+    // Register Sync: Active Backlog alias collision
+    const rsDup = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Backlog</t></is></c><c r="C1" t="inlineStr"><is><t>Active Backlog</t></is></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>No</t></is></c><c r="C2" t="inlineStr"><is><t>Yes</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(parseAcademicRegisterWorkbookDirect(rsDup, DEFAULT_EXCEL_UPLOAD_LIMITS)).rejects.toMatchObject({
+      code: 'EXCEL_DUPLICATE_HEADER',
+    });
+
+    // Eligibility: unsupported column header & formula header
+    const unsupported = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Verdict2</t></is></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>INELIGIBLE</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(parseEligibilityWorkbookDirect(unsupported, DEFAULT_EXCEL_UPLOAD_LIMITS)).rejects.toMatchObject({
+      code: 'EXCEL_UNSUPPORTED_HEADER',
+    });
+
+    const formulaHdr = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="str"><f>"Verdict"</f><v>Verdict</v></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>INELIGIBLE</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(parseEligibilityWorkbookDirect(formulaHdr, DEFAULT_EXCEL_UPLOAD_LIMITS)).rejects.toMatchObject({
+      code: 'EXCEL_HEADER_FORMULA_FORBIDDEN',
+    });
+  });
+
+  it('parses sparse columns 129 and 130 faithfully without dropping verdicts and rejects widths beyond limit (A14)', async () => {
+    const colLetters = (idx0: number) => {
+      let n = idx0 + 1;
+      let out = '';
+      while (n > 0) {
+        out = String.fromCharCode(65 + ((n - 1) % 26)) + out;
+        n = Math.floor((n - 1) / 26);
+      }
+      return out;
+    };
+    for (const col1Based of [129, 130]) {
+      const ref = colLetters(col1Based - 1);
+      const buf = buildMinimalZip(
+        minimalOoxmlFiles(
+          sheetWithRows(
+            `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="${ref}1" t="inlineStr"><is><t>Verdict</t></is></c></row>` +
+              `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO009</t></is></c><c r="${ref}2" t="inlineStr"><is><t>INELIGIBLE</t></is></c></row>`,
+          ),
+        ),
+      );
+      const parsed = await parseEligibilityWorkbookDirect(buf, DEFAULT_EXCEL_UPLOAD_LIMITS);
+      expect(parsed.columnMap.verdict).toBe(col1Based - 1);
+      expect(parsed.dataRows[0]!.cells.get(col1Based - 1)?.rawValue).toBe('INELIGIBLE');
+
+      // When maxColumns is tighter (e.g. 128), fail closed with explicit error — NEVER silently drop!
+      await expect(
+        parseEligibilityWorkbookDirect(buf, { ...DEFAULT_EXCEL_UPLOAD_LIMITS, maxColumns: 128 }),
+      ).rejects.toMatchObject({ code: 'EXCEL_COLUMN_LIMIT_EXCEEDED' });
+    }
+  });
 });

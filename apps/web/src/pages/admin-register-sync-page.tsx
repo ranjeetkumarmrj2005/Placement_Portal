@@ -210,6 +210,8 @@ export function AdminRegisterSyncPage() {
   // Confirm & Cancel dialogs
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmAck, setConfirmAck] = useState(false);
+  const [staleOverrideAck, setStaleOverrideAck] = useState(false);
+  const [staleOverrideReason, setStaleOverrideReason] = useState('');
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
@@ -218,6 +220,7 @@ export function AdminRegisterSyncPage() {
   const [cancelling, setCancelling] = useState(false);
 
   const reqSeqRef = useRef(0);
+  const previewReqSeqRef = useRef(0);
 
   const loadWorkspace = useCallback(async (seasonIdOverride?: string) => {
     const startEpoch = getClientAuthEpoch();
@@ -263,6 +266,7 @@ export function AdminRegisterSyncPage() {
       : null,
     onSessionCleared: () => {
       reqSeqRef.current += 1;
+      previewReqSeqRef.current += 1;
       setSession(null);
       setWorkspace(null);
       setActivePreview(null);
@@ -282,6 +286,8 @@ export function AdminRegisterSyncPage() {
         pageSize?: number;
       } = {},
     ) => {
+      const startEpoch = getClientAuthEpoch();
+      const seq = ++previewReqSeqRef.current;
       setPreviewLoading(true);
       try {
         const next = await portalApi.getRegisterSyncPreview(batchId, {
@@ -292,15 +298,17 @@ export function AdminRegisterSyncPage() {
           page: opts.page ?? previewPage,
           pageSize: opts.pageSize ?? previewPageSize,
         });
+        if (seq !== previewReqSeqRef.current || getClientAuthEpoch() !== startEpoch) return;
         setActivePreview(next);
       } catch (err) {
+        if (seq !== previewReqSeqRef.current || err instanceof StaleAuthResponseError) return;
         setNotice({
           tone: 'danger',
           title: 'Could not load batch preview',
           body: err instanceof ApiClientError ? err.message : 'Please refresh and try again.',
         });
       } finally {
-        setPreviewLoading(false);
+        if (seq === previewReqSeqRef.current) setPreviewLoading(false);
       }
     },
     [previewFilter, previewPage, previewPageSize, previewSearch, previewSortBy, previewSortDir],
@@ -417,6 +425,18 @@ export function AdminRegisterSyncPage() {
       setConfirmError('Confirm that you reviewed all changes and affected drives.');
       return;
     }
+    const requiresStaleOverride = Boolean(
+      activePreview.batch.staleWarning || activePreview.batch.externalSourceRegressed,
+    );
+    if (
+      requiresStaleOverride &&
+      (!staleOverrideAck || staleOverrideReason.trim().length < 10)
+    ) {
+      setConfirmError(
+        'Acknowledge the stale-source warning separately and provide a reason (at least 10 characters).',
+      );
+      return;
+    }
     setConfirming(true);
     setConfirmError(null);
     try {
@@ -428,9 +448,12 @@ export function AdminRegisterSyncPage() {
           previewToken: token,
           fileSha256: activePreview.batch.fileSha256,
           confirmReviewed: true,
+          allowStaleOverride: requiresStaleOverride ? staleOverrideAck : false,
+          staleOverrideReason: requiresStaleOverride ? staleOverrideReason.trim() : null,
         },
         session.csrfToken,
       );
+      previewReqSeqRef.current += 1;
       setPreviewTokens((prev) => {
         const next = { ...prev };
         delete next[activePreview.batch.id];
@@ -439,12 +462,17 @@ export function AdminRegisterSyncPage() {
       setWorkspace(res.workspace);
       setActivePreview(null);
       setConfirmOpen(false);
+      setStaleOverrideAck(false);
+      setStaleOverrideReason('');
+      const appliedBatch = res.batch;
       setNotice({
         tone: 'success',
-        title: `Academic Register Sync ${res.batch.batchCode} applied`,
+        title: appliedBatch
+          ? `Academic Register Sync ${appliedBatch.batchCode} applied`
+          : 'Academic Register Sync applied',
         body: res.idempotentReplay
           ? 'This batch was already applied earlier.'
-          : `${res.batch.counts.changedStudents} student ${res.batch.counts.changedStudents === 1 ? 'record' : 'records'} updated; ${res.batch.counts.affectedDrivesCount} active ${res.batch.counts.affectedDrivesCount === 1 ? 'drive' : 'drives'} flagged for review. Registration receipts, applications, resumes, verified offers, and PlaceD outputs remain intact. Zero emails sent.`,
+          : `${appliedBatch?.counts.changedStudents ?? 0} student ${(appliedBatch?.counts.changedStudents ?? 0) === 1 ? 'record' : 'records'} updated; ${appliedBatch?.counts.affectedDrivesCount ?? 0} active ${(appliedBatch?.counts.affectedDrivesCount ?? 0) === 1 ? 'drive' : 'drives'} flagged for review. Registration receipts, applications, resumes, verified offers, and PlaceD outputs remain intact. Zero emails sent.`,
       });
     } catch (err) {
       setConfirmError(err instanceof ApiClientError ? err.message : 'Unable to apply register sync.');
@@ -579,6 +607,7 @@ export function AdminRegisterSyncPage() {
                   value={selectedSeason.id}
                   onChange={(e) => {
                     const nextId = e.target.value;
+                    previewReqSeqRef.current += 1;
                     setSelectedSeasonId(nextId);
                     setActivePreview(null);
                     setNotice(null);
@@ -595,7 +624,8 @@ export function AdminRegisterSyncPage() {
                 <Badge tone="teal">
                   {selectedSeason.studentCount} verified {selectedSeason.studentCount === 1 ? 'student' : 'students'}
                 </Badge>
-                <Badge tone="neutral">Live Register Rev {selectedSeason.maxRegisterRevision}</Badge>
+                <Badge tone="neutral">Max Student Rev {selectedSeason.maxRegisterRevision}</Badge>
+                <Badge tone="neutral">Season Academic Seq {selectedSeason.academicChangeSeq}</Badge>
                 {selectedSeason.openCorrectionCount > 0 ? (
                   <a
                     href="/admin/corrections"
@@ -691,9 +721,11 @@ export function AdminRegisterSyncPage() {
                       <Button
                         variant="primary"
                         size="sm"
-                        disabled={!activePreview.canConfirm || !activeTokenPresent}
+                        disabled={!activePreview.canConfirm || !activeTokenPresent || previewLoading}
                         onClick={() => {
                           setConfirmAck(false);
+                          setStaleOverrideAck(false);
+                          setStaleOverrideReason('');
                           setConfirmError(null);
                           setConfirmOpen(true);
                         }}
@@ -1280,6 +1312,30 @@ export function AdminRegisterSyncPage() {
                     and PlaceD-derived snapshots, and sends zero unsolicited emails.
                   </span>
                 </label>
+                {activePreview.batch.staleWarning || activePreview.batch.externalSourceRegressed ? (
+                  <div className="space-y-2 rounded-md border border-status-warning-border bg-status-warning-bg/35 p-3">
+                    <label className="flex items-start gap-2 font-semibold text-civic-ink">
+                      <Checkbox
+                        checked={staleOverrideAck}
+                        onCheckedChange={(v) => setStaleOverrideAck(v === true)}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        Explicit stale-source exception: I verified why this older or unprovenanced
+                        academic extract should still be applied.
+                      </span>
+                    </label>
+                    <FormField id="rs-stale-reason" label="Stale-source exception reason" required>
+                      <Textarea
+                        id="rs-stale-reason"
+                        rows={2}
+                        value={staleOverrideReason}
+                        onChange={(e) => setStaleOverrideReason(e.target.value)}
+                        placeholder="Document the verified source and reason (min 10 characters)..."
+                      />
+                    </FormField>
+                  </div>
+                ) : null}
               </div>
               <DialogFooter>
                 <Button variant="secondary" disabled={confirming} onClick={() => setConfirmOpen(false)}>

@@ -25,9 +25,11 @@ import {
   desc,
   driveRoles,
   drives,
+  eligibilityReviewEvents,
   eq,
   inArray,
   isNull,
+  ne,
   placementSeasons,
   rosterEntries,
   seasonMemberships,
@@ -712,6 +714,11 @@ export class RecordsService {
       db.transaction(async (tx) => {
         await this.assertActiveStudentSeasonGrantInTx(tx, actor, seasonId, requestId);
 
+      // A10: Shared season lock serializes correction creation with bulk register sync & eligibility finalization.
+      await tx.execute(
+        sql`SELECT "id" FROM "app"."placement_seasons" WHERE "id" = ${seasonId} FOR UPDATE`,
+      );
+
       const memRes = await tx.execute<typeof seasonMemberships.$inferSelect>(
         sql`SELECT * FROM "app"."season_memberships"
             WHERE "season_id" = ${seasonId} AND "user_id" = ${actor.userId}
@@ -1144,6 +1151,23 @@ export class RecordsService {
           requestId,
         });
 
+        // A10: Look up seasonId first, then lock placement_seasons FOR UPDATE before correction/member/profile.
+        const [corrSeasonRef] = await tx
+          .select({ seasonId: academicCorrectionRequests.seasonId })
+          .from(academicCorrectionRequests)
+          .where(eq(academicCorrectionRequests.id, correctionId))
+          .limit(1);
+        if (!corrSeasonRef) {
+          throw new AccessError(
+            HttpStatus.NOT_FOUND,
+            'CORRECTION_NOT_FOUND',
+            'Correction request was not found.',
+          );
+        }
+        await tx.execute(
+          sql`SELECT "id" FROM "app"."placement_seasons" WHERE "id" = ${corrSeasonRef.seasonId} FOR UPDATE`,
+        );
+
         const lockedRes = await tx.execute<{ id: string }>(
           sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
         );
@@ -1460,6 +1484,23 @@ export class RecordsService {
           entityId: correctionId,
           requestId,
         });
+
+        // A10: Lock placement_seasons FOR UPDATE before academic_correction_requests/member/profile
+        const [ackSeasonRef] = await tx
+          .select({ seasonId: academicCorrectionRequests.seasonId })
+          .from(academicCorrectionRequests)
+          .where(eq(academicCorrectionRequests.id, correctionId))
+          .limit(1);
+        if (!ackSeasonRef) {
+          throw new AccessError(
+            HttpStatus.NOT_FOUND,
+            'CORRECTION_NOT_FOUND',
+            'Correction request was not found.',
+          );
+        }
+        await tx.execute(
+          sql`SELECT "id" FROM "app"."placement_seasons" WHERE "id" = ${ackSeasonRef.seasonId} FOR UPDATE`,
+        );
 
         await tx.execute(
           sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
@@ -1838,6 +1879,76 @@ export class RecordsService {
         .returning();
 
       const impacted = await this.getImpactedDrives(tx, mem.id);
+
+      // A05 / A11: Advance monotonic season academic_change_seq and flag active roster_entries
+      // for academic revalidation when an individual academic correction is reconciled
+      // (contact-only updates do not invalidate academic eligibility).
+      if (!isContactCorrectionField(fieldName)) {
+        await tx
+          .update(placementSeasons)
+          .set({
+            academicChangeSeq: sql`${placementSeasons.academicChangeSeq} + 1`,
+            updatedAt: effectiveAt,
+          })
+          .where(eq(placementSeasons.id, corr.seasonId));
+
+        await tx.execute(
+          sql`SELECT "id" FROM "app"."roster_entries" WHERE "season_membership_id" = ${mem.id} ORDER BY "id" FOR UPDATE`,
+        );
+        const activeRosters = await tx
+          .select({
+            id: rosterEntries.id,
+            driveRoleId: rosterEntries.driveRoleId,
+            status: rosterEntries.status,
+            staleReasonTypes: rosterEntries.staleReasonTypes,
+            version: rosterEntries.version,
+          })
+          .from(rosterEntries)
+          .innerJoin(driveRoles, eq(driveRoles.id, rosterEntries.driveRoleId))
+          .innerJoin(drives, eq(drives.id, driveRoles.driveId))
+          .where(
+            and(
+              eq(rosterEntries.seasonMembershipId, mem.id),
+              ne(drives.status, 'CANCELLED'),
+              ne(driveRoles.status, 'CANCELLED'),
+              inArray(rosterEntries.status, [
+                'ELIGIBLE_APPROVED',
+                'NEEDS_REVIEW',
+                'ELIGIBLE_FLAGGED_FOR_REVIEW',
+              ]),
+            ),
+          );
+
+        for (const rr of activeRosters) {
+          const nextReasonTypes = Array.from(
+            new Set([...(rr.staleReasonTypes ?? []), 'ACADEMIC_CORRECTION']),
+          );
+          await tx
+            .update(rosterEntries)
+            .set({
+              staleSyncPending: true,
+              staleReasonTypes: nextReasonTypes,
+              flagReason: `Academic correction reconciled (${corr.fieldName}, rev ${dto.acknowledgedRegisterRev}) — review required`,
+              version: rr.version + 1,
+              updatedAt: effectiveAt,
+            })
+            .where(eq(rosterEntries.id, rr.id));
+          await tx.insert(eligibilityReviewEvents).values({
+            rosterEntryId: rr.id,
+            driveRoleId: rr.driveRoleId,
+            seasonMembershipId: mem.id,
+            previousStatus: rr.status,
+            newStatus: rr.status,
+            action: 'MARKED_STALE_ACADEMIC_CORRECTION',
+            actorUserId: actor.userId,
+            actingRoleContext: 'ADMIN',
+            reason: `Individual academic correction ${corr.id} (${corr.fieldName}) reconciled to rev ${dto.acknowledgedRegisterRev}. Revalidation required; no automatic rejection or email.`,
+            sourceRevision: `CORR-${dto.acknowledgedRegisterRev}`,
+            createdAt: effectiveAt,
+          });
+        }
+      }
+
       await tx.insert(auditEvents).values({
         seasonId: corr.seasonId,
         actorUserId: actor.userId,
@@ -1900,7 +2011,24 @@ export class RecordsService {
           requestId,
         });
 
-        // Consistent lock order: academic_correction_requests -> writeback_records -> season_memberships -> student_profiles -> academic_semester_records
+        // A10: Lock placement_seasons FOR UPDATE first
+        const [staleSeasonRef] = await tx
+          .select({ seasonId: academicCorrectionRequests.seasonId })
+          .from(academicCorrectionRequests)
+          .where(eq(academicCorrectionRequests.id, correctionId))
+          .limit(1);
+        if (!staleSeasonRef) {
+          throw new AccessError(
+            HttpStatus.NOT_FOUND,
+            'CORRECTION_NOT_FOUND',
+            'Correction request was not found.',
+          );
+        }
+        await tx.execute(
+          sql`SELECT "id" FROM "app"."placement_seasons" WHERE "id" = ${staleSeasonRef.seasonId} FOR UPDATE`,
+        );
+
+        // Consistent lock order: placement_seasons -> academic_correction_requests -> writeback_records -> season_memberships -> student_profiles -> academic_semester_records
       await tx.execute(
         sql`SELECT "id" FROM "app"."academic_correction_requests" WHERE "id" = ${correctionId} FOR UPDATE`,
       );

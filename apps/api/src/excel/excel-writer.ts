@@ -196,6 +196,7 @@ export async function buildAcademicRegisterValidationReportXlsx(params: {
   seasonCode: string;
   sourceRevision: string;
   entries: RegisterSyncEntryView[];
+  totalExpectedRows?: number;
 }): Promise<Buffer> {
   const header: Row = [
     textCell('Row #', true),
@@ -250,6 +251,8 @@ export async function buildAcademicRegisterValidationReportXlsx(params: {
         [textCell('Batch Code', true), textCell(params.batchCode)],
         [textCell('Season', true), textCell(params.seasonCode)],
         [textCell('Source Revision', true), textCell(params.sourceRevision)],
+        [textCell('Expected Rows', true), textCell(String(params.totalExpectedRows ?? params.entries.length))],
+        [textCell('Exported Rows', true), textCell(String(params.entries.length))],
         [textCell('Generated At (UTC)', true), textCell(new Date().toISOString())],
       ],
       columns: [{ width: 22 }, { width: 38 }],
@@ -268,6 +271,7 @@ export async function buildValidationReportXlsx(params: {
   roleTitle: string;
   sourceRevision: string;
   entries: EligibilityRunEntryView[];
+  totalExpectedRows?: number;
 }): Promise<Buffer> {
   const header: Row = [
     textCell('Row #', true),
@@ -318,6 +322,8 @@ export async function buildValidationReportXlsx(params: {
         [textCell('Handoff Run', true), textCell(params.handoffRunCode)],
         [textCell('Role', true), textCell(params.roleTitle)],
         [textCell('Source Revision', true), textCell(params.sourceRevision)],
+        [textCell('Expected Rows', true), textCell(String(params.totalExpectedRows ?? params.entries.length))],
+        [textCell('Exported Rows', true), textCell(String(params.entries.length))],
         [textCell('Generated At (UTC)', true), textCell(new Date().toISOString())],
       ],
       columns: [{ width: 22 }, { width: 38 }],

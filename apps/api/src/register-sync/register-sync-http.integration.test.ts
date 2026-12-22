@@ -610,8 +610,11 @@ describe('Task 5.2b Bulk Verified Academic Register Sync HTTP + PG18 suite', () 
       { schema_version: '1.0', season_id: '2026-27-RS' },
     );
 
-    const pA = (await stage(admin, { seasonId, originalFilename: 'sync-a.xlsx', sourceRevision: 'SYNC-A' }, validBuf)).json<RegisterSyncPreviewView>();
-    const pB = (await stage(admin, { seasonId, originalFilename: 'sync-b.xlsx', sourceRevision: 'SYNC-B' }, validBuf)).json<RegisterSyncPreviewView>();
+    const beforeJobsRes = await migDb.db.execute<{ id: string }>(sql`SELECT id::text AS id FROM pgboss.job`);
+    const beforeJobIds = new Set(beforeJobsRes.rows.map((r) => r.id));
+
+    const pA = (await stage(admin, { seasonId, originalFilename: 'sync-a.xlsx', sourceRevision: 'SYNC-A', academicRegisterRev: 1, preparedAtUtc: new Date(Date.now() + 60_000).toISOString() }, validBuf)).json<RegisterSyncPreviewView>();
+    const pB = (await stage(admin, { seasonId, originalFilename: 'sync-b.xlsx', sourceRevision: 'SYNC-B', academicRegisterRev: 1, preparedAtUtc: new Date(Date.now() + 60_000).toISOString() }, validBuf)).json<RegisterSyncPreviewView>();
 
     expect(pA.canConfirm).toBe(true);
     expect(pA.batch.counts.changedStudents).toBe(3);
@@ -698,8 +701,10 @@ describe('Task 5.2b Bulk Verified Academic Register Sync HTTP + PG18 suite', () 
     expect(batches).toHaveLength(0);
     const notices = await migDb.db.select().from(logicalNotifications).where(sql`${logicalNotifications.idempotencyKey} ILIKE '%RS%'`);
     expect(notices).toHaveLength(0);
-    const pgbossJobs = await migDb.db.execute<{ cnt: string }>(sql`SELECT count(*)::text AS cnt FROM pgboss.job`);
-    expect(Number(pgbossJobs.rows[0]?.cnt ?? '0')).toBe(0);
+    // A13: Assert zero NEW pg-boss jobs created by bulk academic sync (immune to retained completed jobs)
+    const afterJobsRes = await migDb.db.execute<{ id: string }>(sql`SELECT id::text AS id FROM pgboss.job`);
+    const newJobIds = afterJobsRes.rows.map((r) => r.id).filter((id) => !beforeJobIds.has(id));
+    expect(newJobIds).toHaveLength(0);
 
     // Leading-zero student updated cleanly
     const [s4Prof] = await migDb.db.select().from(studentProfiles).where(eq(studentProfiles.seasonMembershipId, s4MemId));

@@ -5,6 +5,27 @@ import { z } from 'zod';
 /* Maps strictly to authoritative fields in docs/PLACED_HANDOFF.md §§2.1–2.2  */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Centralized technical & validation bounds for Bulk Academic Register Sync (A17).
+ * Institutional policy rules remain strictly external / PENDING CONFIRMATION (Q03/Q11).
+ */
+export const ACADEMIC_VALIDATION_BOUNDS = Object.freeze({
+  minPassingYear: 1995,
+  maxPassingYearOffset: 2,
+  minSemester: 1,
+  maxSemester: 10,
+  minAcademicGaps: 0,
+  maxAcademicGaps: 20,
+  maxCgpa10: 10,
+  maxCgpa4: 4,
+  maxPercentage: 100,
+  maxFieldLength: 200,
+  maxShortFieldLength: 120,
+  maxSourceRevisionLength: 120,
+  workerTimeoutMs: 15_000,
+  chunkInsertSize: 500,
+});
+
 export const REGISTER_SYNC_SCHEMA_VERSION = '1.0' as const;
 export const REGISTER_SYNC_PRIMARY_SHEET_NAME = 'ACADEMIC_REGISTER' as const;
 export const REGISTER_SYNC_META_SHEET_NAME = '_REGISTER_META' as const;
@@ -284,13 +305,29 @@ export const StageRegisterSyncMetaSchema = z.object({
 });
 export type StageRegisterSyncMeta = z.infer<typeof StageRegisterSyncMetaSchema>;
 
-export const ConfirmRegisterSyncRequestSchema = z.object({
-  seasonId: z.uuid(),
-  expectedBaseRevision: z.number().int().min(0),
-  previewToken: z.string().trim().min(32).max(128),
-  fileSha256: z.string().regex(/^[0-9a-f]{64}$/i, 'Invalid file digest.'),
-  confirmReviewed: z.literal(true),
-});
+export const ConfirmRegisterSyncRequestSchema = z
+  .object({
+    seasonId: z.uuid(),
+    expectedBaseRevision: z.number().int().min(0),
+    previewToken: z.string().trim().min(32).max(128),
+    fileSha256: z.string().regex(/^[0-9a-f]{64}$/i, 'Invalid file digest.'),
+    confirmReviewed: z.literal(true),
+    // A02: Separate explicit stale-source override requiring a documented reason.
+    allowStaleOverride: z.boolean().optional().default(false),
+    staleOverrideReason: z.string().trim().max(500).nullable().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (
+      val.allowStaleOverride &&
+      (!val.staleOverrideReason || val.staleOverrideReason.trim().length < 10)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['staleOverrideReason'],
+        message: 'Provide a clear reason (at least 10 characters) to apply a known stale academic source.',
+      });
+    }
+  });
 export type ConfirmRegisterSyncRequest = z.infer<typeof ConfirmRegisterSyncRequestSchema>;
 
 export const CancelRegisterSyncRequestSchema = z.object({
@@ -356,9 +393,13 @@ export interface RegisterSyncBatchSummaryView {
   expectedBaseRevision: number;
   status: RegisterSyncBatchStatus;
   staleWarning: boolean;
+  externalSourceRegressed: boolean;
+  staleOverrideApplied: boolean;
+  staleOverrideReason: string | null;
   staleReasons: string[];
   errorSummary: string | null;
   counts: RegisterSyncSummaryCounts;
+  appliedCounts: RegisterSyncSummaryCounts | null;
   stagedByName: string;
   stagedByCode: string;
   confirmedByName: string | null;
@@ -392,7 +433,10 @@ export interface RegisterSyncEntryView {
 export interface RegisterSyncPreviewView {
   batch: RegisterSyncBatchSummaryView;
   currentSeasonMaxRevision: number;
+  currentSeasonAcademicChangeSeq: number;
   isStaleRelativeToLiveRegister: boolean;
+  affectedDrivesChanged: boolean;
+  staleRowsSummary: string[];
   canConfirm: boolean;
   confirmBlockers: string[];
   selfConflictBlocked: boolean;
@@ -412,6 +456,7 @@ export interface RegisterSyncSeasonOption {
   status: string;
   studentCount: number;
   maxRegisterRevision: number;
+  academicChangeSeq: number;
   openCorrectionCount: number;
 }
 

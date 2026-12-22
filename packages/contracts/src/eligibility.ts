@@ -10,6 +10,7 @@ export interface ExcelUploadLimits {
   maxCompressionRatio: number;
   maxUncompressedBytes: number;
   maxDataRows: number;
+  maxColumns?: number;
 }
 
 export const DEFAULT_EXCEL_UPLOAD_LIMITS: Readonly<ExcelUploadLimits> = Object.freeze({
@@ -18,6 +19,7 @@ export const DEFAULT_EXCEL_UPLOAD_LIMITS: Readonly<ExcelUploadLimits> = Object.f
   maxCompressionRatio: 50,
   maxUncompressedBytes: 50 * 1024 * 1024, // 50 MiB
   maxDataRows: 10_000,
+  maxColumns: 256,
 });
 
 export const ELIGIBILITY_IMPORT_SCHEMA_VERSION = '1.0' as const;
@@ -219,7 +221,10 @@ export const StageEligibilityMetaSchema = z.object({
     .trim()
     .min(2, 'Enter a source revision label (e.g. AllDB-2026-10-01-r1).')
     .max(120),
-  importMode: EligibilityImportModeSchema.default('FULL_REPLACEMENT'),
+  // A15: Optional so workbook `_HANDOFF_META.import_mode` is honored when omitted;
+  // defaults to FULL_REPLACEMENT only after reading metadata when both omit it.
+  importMode: EligibilityImportModeSchema.optional(),
+  overrideWorkbookImportMode: z.boolean().optional().default(false),
   producer: HandoffProducerSchema.default('MANUAL_EXCEL'),
   policyRevision: z.string().trim().max(120).nullable().optional(),
   academicRegisterRev: z.number().int().min(0).max(1_000_000).nullable().optional(),
@@ -425,6 +430,7 @@ export interface RosterRevisionComparisonView {
   omittedFlaggedRolls: string[];
   heldForReviewRolls: string[];
   removedFromSetRolls: string[];
+  internalClassificationsRedacted: boolean;
   unchangedCount: number;
   totalTargetMembers: number;
   page: number;
@@ -436,6 +442,14 @@ export interface RosterRevisionComparisonView {
   }>;
 }
 
+export const STALE_REASON_LABELS: Record<string, string> = {
+  ACADEMIC_SYNC: 'Academic Register Update',
+  ACADEMIC_CORRECTION: 'Academic Correction Reconciled',
+  OMITTED_FROM_IMPORT: 'Omitted from Full Replacement',
+  OFFER_CHANGE: 'Verified Offer Update',
+  PENDING_CORRECTION: 'Pending Correction Request',
+};
+
 export interface RosterEntryView {
   id: string;
   rollNumber: string;
@@ -446,6 +460,7 @@ export interface RosterEntryView {
   latestRevisionNo: number | null;
   flagReason: string | null;
   staleSyncPending: boolean;
+  staleReasonTypes: string[];
   hasExistingApplication: boolean;
   updatedAt: string;
 }
@@ -464,6 +479,8 @@ export interface RoleEligibilityWorkspaceView {
   isReadOnlyCrossDrive: boolean;
   counts: {
     eligibleApproved: number;
+    eligibleReadyCount: number;
+    staleSyncReviewCount: number;
     omittedNeedsReview: number;
     needsReview: number;
     ineligibleInternal: number;

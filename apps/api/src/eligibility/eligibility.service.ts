@@ -26,6 +26,7 @@ import {
   type RosterSortField,
 } from '@placemd/contracts';
 import {
+  academicCorrectionRequests,
   and,
   applications,
   auditEvents,
@@ -240,8 +241,12 @@ export class EligibilityService {
   }
 
   /**
-   * Consistent lock ordering (`PM-07`):
-   * `user_role_assignments` (FOR SHARE) -> `drives` (FOR SHARE) -> `drive_roles` (FOR UPDATE on write).
+   * Consistent global lock ordering (`PM-07`, `A08`, `A10`):
+   * `user_role_assignments` (FOR SHARE) -> `placement_seasons` (FOR UPDATE on write)
+   * -> `drives` (FOR SHARE) -> `drive_roles` (FOR UPDATE on write).
+   * Holding `placement_seasons` FOR UPDATE on writes serializes eligibility
+   * finalization against academic register sync and individual corrections,
+   * eliminating READ COMMITTED phantom gaps and lock-order inversions.
    */
   private async resolveRoleAccess(
     tx: Tx,
@@ -274,6 +279,24 @@ export class EligibilityService {
       );
     }
 
+    const [driveSeasonRef] = await tx
+      .select({ seasonId: drives.seasonId })
+      .from(drives)
+      .where(eq(drives.id, driveId))
+      .limit(1);
+    if (!driveSeasonRef) {
+      throw new AccessError(HttpStatus.NOT_FOUND, 'DRIVE_NOT_FOUND', 'Drive not found.');
+    }
+
+    const seasonQuery = tx
+      .select()
+      .from(placementSeasons)
+      .where(eq(placementSeasons.id, driveSeasonRef.seasonId));
+    const [season] = requireWrite ? await seasonQuery.for('update') : await seasonQuery;
+    if (!season) {
+      throw new AccessError(HttpStatus.NOT_FOUND, 'SEASON_NOT_FOUND', 'Season not found.');
+    }
+
     const driveQuery = tx.select().from(drives).where(eq(drives.id, driveId));
     const [drive] = requireWrite ? await driveQuery.for('share') : await driveQuery;
     if (!drive) {
@@ -287,14 +310,6 @@ export class EligibilityService {
     const [role] = requireWrite ? await roleQuery.for('update') : await roleQuery;
     if (!role) {
       throw new AccessError(HttpStatus.NOT_FOUND, 'ROLE_NOT_FOUND', 'Job role not found.');
-    }
-
-    const [season] = await tx
-      .select()
-      .from(placementSeasons)
-      .where(eq(placementSeasons.id, drive.seasonId));
-    if (!season) {
-      throw new AccessError(HttpStatus.NOT_FOUND, 'SEASON_NOT_FOUND', 'Season not found.');
     }
 
     const isAdmin = auth.activeRoleContext === 'ADMIN';
@@ -380,22 +395,28 @@ export class EligibilityService {
   ): EligibilityRunSummaryView {
     const stager = userById.get(run.stagedByUserId);
     const approver = run.approvedByUserId ? userById.get(run.approvedByUserId) : undefined;
-    const currentlyEligibleCount =
-      impact?.currentlyEligibleCount ??
-      (run.retainedCount + run.omittedFlaggedCount);
-    const explicitlyExcludedFromApprovedCount =
-      impact?.explicitlyExcludedFromApprovedCount ?? 0;
-    const retainedUnlistedCount =
-      impact?.retainedUnlistedCount ??
-      (run.importMode === 'INCREMENTAL'
-        ? Math.max(0, currentlyEligibleCount - run.retainedCount - explicitlyExcludedFromApprovedCount)
-        : 0);
+    // A04: Use immutable persisted baseline/impact columns for finalized runs so later
+    // roster changes never rewrite historical before/after breakdowns.
+    const usePersistedSnapshot = run.status === 'APPROVED';
+    const currentlyEligibleCount = usePersistedSnapshot
+      ? run.baselineEligibleCount
+      : (impact?.currentlyEligibleCount ?? (run.retainedCount + run.omittedFlaggedCount));
+    const explicitlyExcludedFromApprovedCount = usePersistedSnapshot
+      ? run.excludedFromApprovedCount
+      : (impact?.explicitlyExcludedFromApprovedCount ?? 0);
+    const retainedUnlistedCount = usePersistedSnapshot
+      ? run.retainedUnlistedCount
+      : (impact?.retainedUnlistedCount ??
+        (run.importMode === 'INCREMENTAL'
+          ? Math.max(0, currentlyEligibleCount - run.retainedCount - explicitlyExcludedFromApprovedCount)
+          : 0));
     const retainedTotalCount = run.retainedCount + retainedUnlistedCount;
-    const totalEligibleAfterApproval =
-      impact?.projectedApprovedCountOverride ??
-      (run.importMode === 'INCREMENTAL'
-        ? Math.max(0, currentlyEligibleCount + run.addedCount - explicitlyExcludedFromApprovedCount)
-        : run.validEligibleCount);
+    const totalEligibleAfterApproval = usePersistedSnapshot
+      ? run.projectedApprovedCount
+      : (impact?.projectedApprovedCountOverride ??
+        (run.importMode === 'INCREMENTAL'
+          ? Math.max(0, currentlyEligibleCount + run.addedCount - explicitlyExcludedFromApprovedCount)
+          : run.validEligibleCount));
     const diff: EligibilityDiffSummary = {
       totalRows: run.totalRows,
       validEligibleCount: run.validEligibleCount,
@@ -641,23 +662,35 @@ export class EligibilityService {
 
       const counts = {
         eligibleApproved: 0,
+        eligibleReadyCount: 0,
+        staleSyncReviewCount: 0,
         omittedNeedsReview: 0,
         needsReview: 0,
         ineligibleInternal: 0,
         removedWithReason: 0,
       };
       for (const row of entryRows) {
-        if (row.entry.status === 'ELIGIBLE_APPROVED') counts.eligibleApproved += 1;
-        else if (row.entry.status === 'ELIGIBLE_FLAGGED_FOR_REVIEW') counts.omittedNeedsReview += 1;
-        else if (row.entry.status === 'NEEDS_REVIEW') counts.needsReview += 1;
-        else if (row.entry.status === 'INELIGIBLE_INTERNAL') counts.ineligibleInternal += 1;
-        else if (row.entry.status === 'ELIGIBLE_REMOVED_WITH_REASON') counts.removedWithReason += 1;
+        if (row.entry.status === 'ELIGIBLE_APPROVED') {
+          counts.eligibleApproved += 1;
+          if (row.entry.staleSyncPending) counts.staleSyncReviewCount += 1;
+          else counts.eligibleReadyCount += 1;
+        } else if (row.entry.status === 'ELIGIBLE_FLAGGED_FOR_REVIEW') {
+          counts.omittedNeedsReview += 1;
+        } else if (row.entry.status === 'NEEDS_REVIEW') {
+          counts.needsReview += 1;
+        } else if (row.entry.status === 'INELIGIBLE_INTERNAL') {
+          counts.ineligibleInternal += 1;
+        } else if (row.entry.status === 'ELIGIBLE_REMOVED_WITH_REASON') {
+          counts.removedWithReason += 1;
+        }
       }
 
       // Unassigned read-only coordinators do NOT see internal-only INELIGIBLE rows
       const visibleEntries = entryRows.filter((row) => {
         if (!ctx.canManage && row.entry.status === 'INELIGIBLE_INTERNAL') return false;
-        if (statusFilter && statusFilter !== 'ALL' && row.entry.status !== statusFilter) {
+        if (statusFilter === 'STALE_SYNC_PENDING') {
+          if (!row.entry.staleSyncPending) return false;
+        } else if (statusFilter && statusFilter !== 'ALL' && row.entry.status !== statusFilter) {
           return false;
         }
         if (search) {
@@ -731,6 +764,7 @@ export class EligibilityService {
             : null,
           flagReason: r.entry.flagReason,
           staleSyncPending: r.entry.staleSyncPending,
+          staleReasonTypes: r.entry.staleReasonTypes ?? [],
           hasExistingApplication: appMemberSet.has(r.entry.seasonMembershipId),
           updatedAt: r.entry.updatedAt.toISOString(),
         })),
@@ -886,9 +920,42 @@ export class EligibilityService {
           );
         }
 
-        const effectiveImportMode: EligibilityImportMode =
-          meta.importMode ||
-          (wbMeta.import_mode === 'INCREMENTAL' ? 'INCREMENTAL' : 'FULL_REPLACEMENT');
+        // A15: Resolve import mode AFTER reading workbook metadata; never silently fall back
+        // from INCREMENTAL to FULL_REPLACEMENT, and surface disagreements explicitly.
+        const wbModeRaw = wbMeta.import_mode?.trim().toUpperCase();
+        let wbMode: EligibilityImportMode | null = null;
+        if (wbModeRaw) {
+          if (wbModeRaw !== 'FULL_REPLACEMENT' && wbModeRaw !== 'INCREMENTAL') {
+            throw new AccessError(
+              HttpStatus.UNPROCESSABLE_ENTITY,
+              'INVALID_IMPORT_MODE',
+              `Workbook _HANDOFF_META specifies unsupported import_mode "${wbMeta.import_mode}". Use FULL_REPLACEMENT or INCREMENTAL.`,
+            );
+          }
+          wbMode = wbModeRaw;
+        }
+        let effectiveImportMode: EligibilityImportMode;
+        let importModeSource: 'REQUEST' | 'WORKBOOK_META' | 'DEFAULT' | 'REQUEST_OVERRIDE';
+        if (meta.importMode && wbMode && meta.importMode !== wbMode) {
+          if (!meta.overrideWorkbookImportMode) {
+            throw new AccessError(
+              HttpStatus.CONFLICT,
+              'IMPORT_MODE_MISMATCH',
+              `Workbook metadata declares "${wbMode}", but this upload requested "${meta.importMode}". Choose the matching Import Method or explicitly confirm overriding the workbook mode.`,
+            );
+          }
+          effectiveImportMode = meta.importMode;
+          importModeSource = 'REQUEST_OVERRIDE';
+        } else if (meta.importMode) {
+          effectiveImportMode = meta.importMode;
+          importModeSource = 'REQUEST';
+        } else if (wbMode) {
+          effectiveImportMode = wbMode;
+          importModeSource = 'WORKBOOK_META';
+        } else {
+          effectiveImportMode = 'FULL_REPLACEMENT';
+          importModeSource = 'DEFAULT';
+        }
 
         const now = await this.getDbClock(tx);
         let asOf = now;
@@ -905,8 +972,15 @@ export class EligibilityService {
             ? Number.parseInt(wbMeta.academic_register_rev, 10)
             : null);
 
-        // Load cohort memberships in target season AND check roll numbers across other seasons
-        const [seasonMembers, otherSeasonMembers, currentEntries, latestRevs] = await Promise.all([
+        // Load cohort memberships in target season, other seasons, offers, open corrections, current entries, latest revision
+        const [
+          seasonMembers,
+          otherSeasonMembers,
+          currentEntries,
+          latestRevs,
+          seasonOffers,
+          seasonOpenCorrs,
+        ] = await Promise.all([
           tx
             .select({
               id: seasonMemberships.id,
@@ -916,6 +990,7 @@ export class EligibilityService {
               registrationStatus: seasonMemberships.registrationStatus,
               fullName: users.fullName,
               registerRevision: studentProfiles.registerRevision,
+              lastSyncedAt: studentProfiles.lastSyncedAt,
             })
             .from(seasonMemberships)
             .innerJoin(users, eq(users.id, seasonMemberships.userId))
@@ -943,10 +1018,49 @@ export class EligibilityService {
             )
             .orderBy(desc(rosterRevisions.revisionNo))
             .limit(1),
+          tx
+            .select({
+              seasonMembershipId: verifiedOffers.seasonMembershipId,
+              updatedAt: verifiedOffers.updatedAt,
+            })
+            .from(verifiedOffers)
+            .where(eq(verifiedOffers.seasonId, ctx.drive.seasonId)),
+          tx
+            .select({
+              seasonMembershipId: academicCorrectionRequests.seasonMembershipId,
+            })
+            .from(academicCorrectionRequests)
+            .where(
+              and(
+                eq(academicCorrectionRequests.seasonId, ctx.drive.seasonId),
+                inArray(academicCorrectionRequests.status, [
+                  'SUBMITTED',
+                  'APPROVED_PENDING_REGISTER_SYNC',
+                ]),
+              ),
+            ),
         ]);
 
         const memberByRoll = new Map(
           seasonMembers.map((m) => [normalizeRollValue(m.rollNumber), m]),
+        );
+        const memberById = new Map(seasonMembers.map((m) => [m.id, m]));
+        const offerStatsByMember = new Map<string, { count: number; latestMs: number; latestIso: string }>();
+        for (const o of seasonOffers) {
+          const ms = o.updatedAt.getTime();
+          const cur = offerStatsByMember.get(o.seasonMembershipId);
+          if (!cur) offerStatsByMember.set(o.seasonMembershipId, { count: 1, latestMs: ms, latestIso: o.updatedAt.toISOString() });
+          else {
+            cur.count += 1;
+            if (ms > cur.latestMs) { cur.latestMs = ms; cur.latestIso = o.updatedAt.toISOString(); }
+          }
+        }
+        const openCorrCountByMember = new Map<string, number>();
+        for (const c of seasonOpenCorrs) {
+          openCorrCountByMember.set(c.seasonMembershipId, (openCorrCountByMember.get(c.seasonMembershipId) ?? 0) + 1);
+        }
+        const existingEntryByMemberId = new Map(
+          currentEntries.map((e) => [e.seasonMembershipId, e]),
         );
         const otherSeasonRollSet = new Set(
           otherSeasonMembers.map((m) => normalizeRollValue(m.rollNumber)),
@@ -1374,7 +1488,7 @@ export class EligibilityService {
           let syntheticRowOffset = maxDataRowNo + 1;
           for (const [memberId] of currentlyApprovedByMemberId.entries()) {
             if (validEligibleMemberIds.has(memberId) || explicitlyListedMemberIds.has(memberId)) continue;
-            const mem = seasonMembers.find((m) => m.id === memberId);
+            const mem = memberById.get(memberId);
             if (!mem) continue;
             affectedMemberUserIds.add(mem.userId);
             const isSelfOmitted = mem.userId === auth.userId;
@@ -1425,7 +1539,7 @@ export class EligibilityService {
         const projectedApprovedRolls = new Set<string>(validEligibleRolls);
         if (effectiveImportMode === 'INCREMENTAL') {
           for (const [mid] of currentlyApprovedByMemberId.entries()) {
-            const mem = seasonMembers.find((m) => m.id === mid);
+            const mem = memberById.get(mid);
             if (mem) projectedApprovedRolls.add(normalizeRollValue(mem.rollNumber));
           }
           // Explicit non-ELIGIBLE verdicts in INCREMENTAL mode remove that student from the approved set
@@ -1443,6 +1557,43 @@ export class EligibilityService {
         const sortedApprovedRolls = Array.from(projectedApprovedRolls).sort();
         const normalizedSetHash = sha256Hex(sortedApprovedRolls.join('|'));
         const payloadSha256 = sha256Hex(canonicalPayloadPairs.sort().join('|') || 'EMPTY');
+
+        // A04: Persist exact baseline/retained/excluded/projected counts at stage time
+        const baselineEligibleCount = currentlyApprovedByMemberId.size;
+        const excludedFromApprovedCount = stagedEntries.filter(
+          (e) =>
+            !e.isBlocking &&
+            e.validationOutcome === 'MATCHED_ELIGIBLE' &&
+            e.verdict !== 'ELIGIBLE' &&
+            e.seasonMembershipId !== null &&
+            currentlyApprovedByMemberId.has(e.seasonMembershipId),
+        ).length;
+        const retainedUnlistedCount =
+          effectiveImportMode === 'INCREMENTAL'
+            ? Math.max(0, baselineEligibleCount - retainedCount - excludedFromApprovedCount)
+            : 0;
+        const projectedApprovedCount = sortedApprovedRolls.length;
+
+        // A03: Per-member freshness & pre-existing hold checks (sync, offer, open corrections)
+        let staleAgainstMemberSyncCount = 0;
+        let staleAgainstOfferCount = 0;
+        let unresolvedHoldPreservedCount = 0;
+        let openCorrMemberCount = 0;
+        for (const e of stagedEntries) {
+          if (!e.seasonMembershipId || e.validationOutcome !== 'MATCHED_ELIGIBLE') continue;
+          const mem = memberById.get(e.seasonMembershipId);
+          const off = offerStatsByMember.get(e.seasonMembershipId);
+          const openCorrs = openCorrCountByMember.get(e.seasonMembershipId) ?? 0;
+          const prevEntry = existingEntryByMemberId.get(e.seasonMembershipId);
+          if (mem?.lastSyncedAt && asOf.getTime() < mem.lastSyncedAt.getTime()) {
+            staleAgainstMemberSyncCount += 1;
+          }
+          if (off && asOf.getTime() < off.latestMs) {
+            staleAgainstOfferCount += 1;
+          }
+          if (openCorrs > 0) openCorrMemberCount += 1;
+          if (prevEntry?.staleSyncPending) unresolvedHoldPreservedCount += 1;
+        }
 
         // Stale-source warnings
         const staleReasons: string[] = [];
@@ -1462,6 +1613,26 @@ export class EligibilityService {
             );
           }
         }
+        if (staleAgainstMemberSyncCount > 0) {
+          staleReasons.push(
+            `${staleAgainstMemberSyncCount} matched ${staleAgainstMemberSyncCount === 1 ? 'student has' : 'students have'} a newer verified academic update than this file's preparation timestamp.`,
+          );
+        }
+        if (staleAgainstOfferCount > 0) {
+          staleReasons.push(
+            `${staleAgainstOfferCount} matched ${staleAgainstOfferCount === 1 ? 'student has' : 'students have'} a newer verified offer record than this file's preparation timestamp.`,
+          );
+        }
+        if (unresolvedHoldPreservedCount > 0) {
+          staleReasons.push(
+            `${unresolvedHoldPreservedCount} matched ${unresolvedHoldPreservedCount === 1 ? 'student carries' : 'students carry'} an unresolved review hold that will stay active unless fresh verified provenance clears it.`,
+          );
+        }
+        if (openCorrMemberCount > 0) {
+          staleReasons.push(
+            `${openCorrMemberCount} matched ${openCorrMemberCount === 1 ? 'student has' : 'students have'} an open individual correction request pending resolution.`,
+          );
+        }
         if (wbMeta.row_count && /^\d+$/.test(wbMeta.row_count)) {
           const declared = Number.parseInt(wbMeta.row_count, 10);
           if (declared !== parsedBook.dataRows.length) {
@@ -1479,7 +1650,8 @@ export class EligibilityService {
           omittedFlaggedCount === 0 &&
           explicitNeedsReviewCount === 0 &&
           explicitIneligibleCount === 0 &&
-          addedCount === 0;
+          addedCount === 0 &&
+          unresolvedHoldPreservedCount === 0;
 
         const status: HandoffRunStatus =
           blockingErrorCount > 0
@@ -1528,6 +1700,11 @@ export class EligibilityService {
             omittedFlaggedCount,
             explicitNeedsReviewCount,
             explicitIneligibleCount,
+            baselineEligibleCount,
+            retainedUnlistedCount,
+            excludedFromApprovedCount,
+            projectedApprovedCount,
+            importModeSource,
             staleReasons,
             errorSummary,
             blockingErrorCount,
@@ -1542,21 +1719,38 @@ export class EligibilityService {
         for (let i = 0; i < stagedEntries.length; i += CHUNK_SIZE) {
           const chunk = stagedEntries.slice(i, i + CHUNK_SIZE);
           await tx.insert(eligibilityHandoffEntries).values(
-            chunk.map((e) => ({
-              handoffRunId: run!.id,
-              rowNumber: e.rowNumber,
-              rawRollNumber: e.rawRollNumber,
-              normalizedRollNumber: e.normalizedRollNumber,
-              seasonMembershipId: e.seasonMembershipId,
-              verdict: e.verdict,
-              validationOutcome: e.validationOutcome,
-              severity: e.severity,
-              isBlocking: e.isBlocking,
-              uploadedFullName: e.uploadedFullName,
-              uploadedBranch: e.uploadedBranch,
-              message: e.message,
-              reasonCodes: e.reasonCodes,
-            })),
+            chunk.map((e) => {
+              const mem = e.seasonMembershipId ? memberById.get(e.seasonMembershipId) : undefined;
+              const off = e.seasonMembershipId ? offerStatsByMember.get(e.seasonMembershipId) : undefined;
+              const openCorrs = e.seasonMembershipId ? (openCorrCountByMember.get(e.seasonMembershipId) ?? 0) : 0;
+              const prevEntry = e.seasonMembershipId ? existingEntryByMemberId.get(e.seasonMembershipId) : undefined;
+              const snapshot = mem
+                ? {
+                    registerRevision: mem.registerRevision ?? 0,
+                    lastSyncedAt: mem.lastSyncedAt ? mem.lastSyncedAt.toISOString() : null,
+                    offerCount: off?.count ?? 0,
+                    latestOfferUpdatedAt: off?.latestIso ?? null,
+                    openCorrectionCount: openCorrs,
+                    staleSyncPending: prevEntry?.staleSyncPending ?? false,
+                  }
+                : null;
+              return {
+                handoffRunId: run!.id,
+                rowNumber: e.rowNumber,
+                rawRollNumber: e.rawRollNumber,
+                normalizedRollNumber: e.normalizedRollNumber,
+                seasonMembershipId: e.seasonMembershipId,
+                verdict: e.verdict,
+                validationOutcome: e.validationOutcome,
+                severity: e.severity,
+                isBlocking: e.isBlocking,
+                uploadedFullName: e.uploadedFullName,
+                uploadedBranch: e.uploadedBranch,
+                message: e.message,
+                reasonCodes: e.reasonCodes,
+                sourceSnapshotJson: snapshot,
+              };
+            }),
           );
         }
 
@@ -1758,7 +1952,7 @@ export class EligibilityService {
             .where(eq(rosterRevisions.sourceHandoffRunId, run.id))
             .limit(1)
         : [];
-    const explicitlyExcludedFromApprovedCount = rawEntries.filter(
+    const liveExcludedFromApproved = rawEntries.filter(
       (r) =>
         !r.entry.isBlocking &&
         r.entry.validationOutcome === 'MATCHED_ELIGIBLE' &&
@@ -1766,15 +1960,20 @@ export class EligibilityService {
         r.entry.seasonMembershipId !== null &&
         approvedSet.has(r.entry.seasonMembershipId),
     ).length;
-    const retainedUnlistedCount =
-      run.importMode === 'INCREMENTAL'
-        ? Math.max(0, approvedSet.size - run.retainedCount - explicitlyExcludedFromApprovedCount)
-        : 0;
-    const projectedOverride =
-      runRevRows[0]?.approvedCount ??
-      (run.importMode === 'INCREMENTAL'
-        ? Math.max(0, approvedSet.size + run.addedCount - explicitlyExcludedFromApprovedCount)
-        : run.validEligibleCount);
+    const isApprovedHistory = run.status === 'APPROVED';
+    const explicitlyExcludedFromApprovedCount = isApprovedHistory
+      ? run.excludedFromApprovedCount
+      : liveExcludedFromApproved;
+    const retainedUnlistedCount = isApprovedHistory
+      ? run.retainedUnlistedCount
+      : (run.importMode === 'INCREMENTAL'
+          ? Math.max(0, approvedSet.size - run.retainedCount - liveExcludedFromApproved)
+          : 0);
+    const projectedOverride = isApprovedHistory
+      ? (runRevRows[0]?.approvedCount ?? run.projectedApprovedCount)
+      : (run.importMode === 'INCREMENTAL'
+          ? Math.max(0, approvedSet.size + run.addedCount - liveExcludedFromApproved)
+          : run.validEligibleCount);
 
     const slice = filtered.slice((page - 1) * pageSize, page * pageSize);
     return {
@@ -1783,10 +1982,9 @@ export class EligibilityService {
         userById,
         freshPreviewToken && auth.userId === run.stagedByUserId ? freshPreviewToken : null,
         {
-          currentlyEligibleCount:
-            run.status === 'APPROVED'
-              ? run.retainedCount + run.omittedFlaggedCount
-              : approvedSet.size,
+          currentlyEligibleCount: isApprovedHistory
+            ? run.baselineEligibleCount
+            : approvedSet.size,
           retainedUnlistedCount,
           explicitlyExcludedFromApprovedCount,
           projectedApprovedCountOverride: projectedOverride,
@@ -1845,28 +2043,116 @@ export class EligibilityService {
     const runId = parseUuid(rawRunId, 'INVALID_RUN_ID', 'Invalid handoff run identifier.');
     const { db } = this.requireDb();
 
+    // A16: Stream ALL stored handoff entries via bounded DB chunks with zero truncation cap.
     return runWithDenialAudit(db, () =>
       db.transaction(async (tx) => {
         const ctx = await this.resolveRoleAccess(tx, auth, driveId, roleId, true, requestId);
-        const preview = await this.buildRunPreviewInTx(
-          tx,
-          auth,
-          ctx,
-          runId,
-          'all',
-          '',
-          1,
-          this.env.excelUploadLimits.maxDataRows + 500,
-        );
+        const [run] = await tx
+          .select()
+          .from(eligibilityHandoffRuns)
+          .where(
+            and(
+              eq(eligibilityHandoffRuns.id, runId),
+              eq(eligibilityHandoffRuns.driveRoleId, ctx.role.id),
+            ),
+          );
+        if (!run) {
+          throw new AccessError(
+            HttpStatus.NOT_FOUND,
+            'HANDOFF_RUN_NOT_FOUND',
+            'Staged eligibility import run not found.',
+          );
+        }
+        const [approvedMembers, totalRes] = await Promise.all([
+          tx
+            .select({ seasonMembershipId: rosterEntries.seasonMembershipId })
+            .from(rosterEntries)
+            .where(
+              and(
+                eq(rosterEntries.driveRoleId, ctx.role.id),
+                eq(rosterEntries.status, 'ELIGIBLE_APPROVED'),
+              ),
+            ),
+          tx.execute<{ cnt: string }>(sql`
+            SELECT COUNT(*)::text AS cnt
+            FROM "app"."eligibility_handoff_entries"
+            WHERE "handoff_run_id" = ${run.id}
+          `),
+        ]);
+        const approvedSet = new Set(approvedMembers.map((a) => a.seasonMembershipId));
+        const totalExpectedRows = Number(totalRes.rows[0]?.cnt ?? '0');
+
+        const allEntries: EligibilityRunEntryView[] = [];
+        const REPORT_CHUNK = 500;
+        let lastRowNumber = 0;
+        while (true) {
+          const chunk = await tx
+            .select({
+              entry: eligibilityHandoffEntries,
+              matchedFullName: users.fullName,
+              matchedBranch: seasonMemberships.programmeBranch,
+            })
+            .from(eligibilityHandoffEntries)
+            .leftJoin(
+              seasonMemberships,
+              eq(seasonMemberships.id, eligibilityHandoffEntries.seasonMembershipId),
+            )
+            .leftJoin(users, eq(users.id, seasonMemberships.userId))
+            .where(
+              and(
+                eq(eligibilityHandoffEntries.handoffRunId, run.id),
+                sql`${eligibilityHandoffEntries.rowNumber} > ${lastRowNumber}`,
+              ),
+            )
+            .orderBy(eligibilityHandoffEntries.rowNumber)
+            .limit(REPORT_CHUNK);
+          if (chunk.length === 0) break;
+          for (const r of chunk) {
+            lastRowNumber = r.entry.rowNumber;
+            const alreadyApproved = Boolean(
+              r.entry.seasonMembershipId && approvedSet.has(r.entry.seasonMembershipId),
+            );
+            allEntries.push({
+              id: r.entry.id,
+              rowNumber: r.entry.rowNumber,
+              rawRollNumber: r.entry.rawRollNumber,
+              normalizedRollNumber: r.entry.normalizedRollNumber,
+              uploadedFullName: r.entry.uploadedFullName,
+              uploadedBranch: r.entry.uploadedBranch,
+              matchedFullName: r.matchedFullName ?? null,
+              matchedBranch: r.matchedBranch ?? null,
+              verdict: r.entry.verdict as HandoffVerdict,
+              validationOutcome: r.entry.validationOutcome as EligibilityValidationOutcome,
+              severity: r.entry.severity as EligibilityValidationSeverity,
+              isBlocking: r.entry.isBlocking,
+              reasonCodes: r.entry.reasonCodes ?? [],
+              message: r.entry.message,
+              diffBucket: diffBucketFor(
+                r.entry.validationOutcome as EligibilityValidationOutcome,
+                r.entry.verdict as HandoffVerdict,
+                r.entry.isBlocking,
+                alreadyApproved,
+              ),
+            });
+          }
+          if (chunk.length < REPORT_CHUNK) break;
+        }
+        allEntries.sort((a, b) => {
+          const rank = (x: EligibilityRunEntryView) =>
+            x.isBlocking ? 0 : x.severity === 'WARNING' ? 1 : 2;
+          return rank(a) - rank(b) || a.rowNumber - b.rowNumber;
+        });
+
         const buffer = await buildValidationReportXlsx({
-          handoffRunCode: preview.run.handoffRunCode,
+          handoffRunCode: run.handoffRunCode,
           roleTitle: ctx.role.title,
-          sourceRevision: preview.run.sourceRevision,
-          entries: preview.entries,
+          sourceRevision: run.sourceRevision,
+          entries: allEntries,
+          totalExpectedRows,
         });
         return {
           buffer,
-          filename: `Validation-Report-${preview.run.handoffRunCode}.xlsx`,
+          filename: `Validation-Report-${run.handoffRunCode}.xlsx`,
         };
       }),
     );
@@ -2081,85 +2367,486 @@ export class EligibilityService {
             }
           }
 
-          // Check whether academic register or verified offers changed for affected students AFTER staging
-          const [profDrift, offerDrift] = await Promise.all([
+          // A08: Lock affected season_memberships (sorted UUIDs) FOR SHARE before checking
+          // authoritative profile/offer/correction drift, under the outer placement_seasons FOR UPDATE lock.
+          const sortedAffectedMemberIds = Array.from(new Set(affectedMemberIds)).sort();
+          await tx
+            .select({ id: seasonMemberships.id })
+            .from(seasonMemberships)
+            .where(inArray(seasonMemberships.id, sortedAffectedMemberIds))
+            .orderBy(seasonMemberships.id)
+            .for('share');
+
+          const [profRowsLive, offerRowsLive, corrRowsLive] = await Promise.all([
             tx
-              .select({ seasonMembershipId: studentProfiles.seasonMembershipId })
+              .select({
+                seasonMembershipId: studentProfiles.seasonMembershipId,
+                registerRevision: studentProfiles.registerRevision,
+                lastSyncedAt: studentProfiles.lastSyncedAt,
+              })
               .from(studentProfiles)
-              .where(
-                and(
-                  inArray(studentProfiles.seasonMembershipId, affectedMemberIds),
-                  sql`(${studentProfiles.lastSyncedAt} IS NOT NULL AND ${studentProfiles.lastSyncedAt} > ${run.createdAt}) OR (${!run.staleWarning && run.academicRegisterRev !== null} AND ${studentProfiles.registerRevision} > ${run.academicRegisterRev ?? 0})`,
-                ),
-              )
-              .limit(1),
+              .where(inArray(studentProfiles.seasonMembershipId, sortedAffectedMemberIds)),
             tx
-              .select({ id: verifiedOffers.id })
+              .select({
+                seasonMembershipId: verifiedOffers.seasonMembershipId,
+                updatedAt: verifiedOffers.updatedAt,
+              })
               .from(verifiedOffers)
               .where(
                 and(
                   eq(verifiedOffers.seasonId, ctx.drive.seasonId),
-                  inArray(verifiedOffers.seasonMembershipId, affectedMemberIds),
-                  sql`${verifiedOffers.updatedAt} > ${run.createdAt}`,
+                  inArray(verifiedOffers.seasonMembershipId, sortedAffectedMemberIds),
                 ),
-              )
-              .limit(1),
+              ),
+            tx
+              .select({
+                seasonMembershipId: academicCorrectionRequests.seasonMembershipId,
+              })
+              .from(academicCorrectionRequests)
+              .where(
+                and(
+                  eq(academicCorrectionRequests.seasonId, ctx.drive.seasonId),
+                  inArray(academicCorrectionRequests.seasonMembershipId, sortedAffectedMemberIds),
+                  inArray(academicCorrectionRequests.status, [
+                    'SUBMITTED',
+                    'APPROVED_PENDING_REGISTER_SYNC',
+                  ]),
+                ),
+              ),
           ]);
-          if (profDrift.length > 0) {
+          const liveProfByMember = new Map(profRowsLive.map((p) => [p.seasonMembershipId, p]));
+          const liveOffersByMember = new Map<string, { count: number; latestMs: number }>();
+          for (const o of offerRowsLive) {
+            const ms = o.updatedAt.getTime();
+            const cur = liveOffersByMember.get(o.seasonMembershipId);
+            if (!cur) liveOffersByMember.set(o.seasonMembershipId, { count: 1, latestMs: ms });
+            else {
+              cur.count += 1;
+              if (ms > cur.latestMs) cur.latestMs = ms;
+            }
+          }
+          const liveOpenCorrByMember = new Map<string, number>();
+          for (const c of corrRowsLive) {
+            liveOpenCorrByMember.set(c.seasonMembershipId, (liveOpenCorrByMember.get(c.seasonMembershipId) ?? 0) + 1);
+          }
+
+          let hasRegisterDrift = false;
+          let hasOfferDrift = false;
+          for (const e of entries) {
+            if (!e.seasonMembershipId) continue;
+            const liveProf = liveProfByMember.get(e.seasonMembershipId);
+            const liveOff = liveOffersByMember.get(e.seasonMembershipId);
+            const snap = (e.sourceSnapshotJson as {
+              registerRevision?: number;
+              lastSyncedAt?: string | null;
+              offerCount?: number;
+              latestOfferUpdatedAt?: string | null;
+            } | null) ?? null;
+
+            if (snap) {
+              if ((liveProf?.registerRevision ?? 0) !== (snap.registerRevision ?? 0)) {
+                hasRegisterDrift = true;
+              }
+              const liveSyncedMs = liveProf?.lastSyncedAt ? liveProf.lastSyncedAt.getTime() : null;
+              const snapSyncedMs = snap.lastSyncedAt ? new Date(snap.lastSyncedAt).getTime() : null;
+              if (liveSyncedMs !== snapSyncedMs) {
+                hasRegisterDrift = true;
+              }
+              if ((liveOff?.count ?? 0) !== (snap.offerCount ?? 0)) {
+                hasOfferDrift = true;
+              }
+              const snapOffMs = snap.latestOfferUpdatedAt ? new Date(snap.latestOfferUpdatedAt).getTime() : null;
+              if ((liveOff?.latestMs ?? null) !== snapOffMs) {
+                hasOfferDrift = true;
+              }
+            } else {
+              if (liveProf?.lastSyncedAt && liveProf.lastSyncedAt.getTime() > run.createdAt.getTime()) {
+                hasRegisterDrift = true;
+              }
+              if (!run.staleWarning && run.academicRegisterRev !== null && (liveProf?.registerRevision ?? 0) > run.academicRegisterRev) {
+                hasRegisterDrift = true;
+              }
+              if (liveOff && liveOff.latestMs > run.createdAt.getTime()) {
+                hasOfferDrift = true;
+              }
+            }
+          }
+          if (hasRegisterDrift) {
             throw new AccessError(
               HttpStatus.CONFLICT,
               'STALE_REGISTER_DRIFT',
               'Academic records for one or more students changed after this preview was created. Re-upload to generate a fresh preview.',
             );
           }
-          if (offerDrift.length > 0) {
+          if (hasOfferDrift) {
             throw new AccessError(
               HttpStatus.CONFLICT,
               'STALE_OFFER_DRIFT',
               'Verified offer records for one or more students changed after this preview was created. Re-upload to generate a fresh preview.',
             );
           }
-        }
 
-        const existingEntries = await tx
-          .select()
-          .from(rosterEntries)
-          .where(eq(rosterEntries.driveRoleId, ctx.role.id));
-        const existingByMemberId = new Map(
-          existingEntries.map((e) => [e.seasonMembershipId, e]),
-        );
+          const existingEntries = await tx
+            .select()
+            .from(rosterEntries)
+            .where(eq(rosterEntries.driveRoleId, ctx.role.id));
+          const existingByMemberId = new Map(
+            existingEntries.map((e) => [e.seasonMembershipId, e]),
+          );
 
-        // Compute final approved member set (immutable snapshot)
-        const finalApprovedMap = new Map<string, string>(); // memberId -> rollNumber
-        if (run.importMode === 'INCREMENTAL') {
-          for (const ex of existingEntries) {
-            if (ex.status === 'ELIGIBLE_APPROVED') {
-              const [mem] = await tx
-                .select({ rollNumber: seasonMemberships.rollNumber })
+          // A17: Bulk load existing approved member roll numbers in one query (no N+1 loop!)
+          const finalApprovedMap = new Map<string, string>();
+          if (run.importMode === 'INCREMENTAL') {
+            const existingApprovedIds = existingEntries
+              .filter((ex) => ex.status === 'ELIGIBLE_APPROVED')
+              .map((ex) => ex.seasonMembershipId);
+            if (existingApprovedIds.length > 0) {
+              const exMems = await tx
+                .select({
+                  id: seasonMemberships.id,
+                  rollNumber: seasonMemberships.rollNumber,
+                })
                 .from(seasonMemberships)
-                .where(eq(seasonMemberships.id, ex.seasonMembershipId));
-              if (mem) finalApprovedMap.set(ex.seasonMembershipId, normalizeRollValue(mem.rollNumber));
+                .where(inArray(seasonMemberships.id, existingApprovedIds));
+              for (const mem of exMems) {
+                finalApprovedMap.set(mem.id, normalizeRollValue(mem.rollNumber));
+              }
             }
           }
-        }
-        for (const e of entries) {
-          if (e.validationOutcome === 'MATCHED_ELIGIBLE' && e.seasonMembershipId) {
-            if (e.verdict === 'ELIGIBLE') {
-              finalApprovedMap.set(e.seasonMembershipId, normalizeRollValue(e.normalizedRollNumber));
-            } else {
-              finalApprovedMap.delete(e.seasonMembershipId);
+          for (const e of entries) {
+            if (e.validationOutcome === 'MATCHED_ELIGIBLE' && e.seasonMembershipId) {
+              if (e.verdict === 'ELIGIBLE') {
+                finalApprovedMap.set(e.seasonMembershipId, normalizeRollValue(e.normalizedRollNumber));
+              } else {
+                finalApprovedMap.delete(e.seasonMembershipId);
+              }
             }
           }
-        }
 
-        const sortedApproved = Array.from(finalApprovedMap.entries()).sort((a, b) =>
-          a[1].localeCompare(b[1]),
-        );
-        const normalizedSetHash = sha256Hex(sortedApproved.map((p) => p[1]).join('|'));
+          const sortedApproved = Array.from(finalApprovedMap.entries()).sort((a, b) =>
+            a[1].localeCompare(b[1]),
+          );
+          const normalizedSetHash = sha256Hex(sortedApproved.map((p) => p[1]).join('|'));
+          const nextRevNo = ctx.role.activeRosterRevisionNo + 1;
+          const now = await this.getDbClock(tx);
+
+          // 1. Insert unfinalized roster_revision header (deferred trigger asserts finalized + exact count at commit)
+          const [newRev] = await tx
+            .insert(rosterRevisions)
+            .values({
+              seasonId: ctx.drive.seasonId,
+              driveRoleId: ctx.role.id,
+              revisionNo: nextRevNo,
+              sourceHandoffRunId: run.id,
+              sourceRevision: run.sourceRevision,
+              sourcePreparedAt: run.asOf,
+              academicRegisterRevAtApproval: run.academicRegisterRev,
+              normalizedSetHash,
+              approvedCount: sortedApproved.length,
+              addedCount: run.addedCount,
+              omittedFlaggedCount: run.omittedFlaggedCount,
+              isFinalized: false,
+              approvedByUserId: auth.userId,
+              approvedAt: now,
+            })
+            .returning();
+
+          // 2. Insert immutable roster_revision_members (chunked)
+          const CHUNK = 500;
+          for (let i = 0; i < sortedApproved.length; i += CHUNK) {
+            const batch = sortedApproved.slice(i, i + CHUNK);
+            await tx.insert(rosterRevisionMembers).values(
+              batch.map(([seasonMembershipId, rollNumberSnapshot]) => ({
+                rosterRevisionId: newRev!.id,
+                seasonId: ctx.drive.seasonId,
+                driveRoleId: ctx.role.id,
+                seasonMembershipId,
+                rollNumberSnapshot,
+              })),
+            );
+          }
+
+          // 3. Flip one-way finalization lock (false -> true)
+          await tx
+            .update(rosterRevisions)
+            .set({ isFinalized: true })
+            .where(eq(rosterRevisions.id, newRev!.id));
+
+          // A03: NEVER silently wipe unresolved review holds unless verified freshness evidence
+          // proves the uploaded source reflects the newer academic/offer/correction state.
+          const canClearMemberHold = (memberId: string): boolean => {
+            const liveProf = liveProfByMember.get(memberId);
+            const liveOff = liveOffersByMember.get(memberId);
+            const liveOpenCorrs = liveOpenCorrByMember.get(memberId) ?? 0;
+            if (liveOpenCorrs > 0) return false;
+            if (liveProf?.lastSyncedAt && run.asOf.getTime() <= liveProf.lastSyncedAt.getTime()) {
+              return false;
+            }
+            if (liveOff && run.asOf.getTime() <= liveOff.latestMs) {
+              return false;
+            }
+            const liveRegRev = liveProf?.registerRevision ?? 0;
+            if (liveRegRev > 0 && (run.academicRegisterRev === null || run.academicRegisterRev < liveRegRev)) {
+              return false;
+            }
+            return true;
+          };
+
+          const upsertStatus = async (
+            seasonMembershipId: string,
+            newStatus: RosterEntryStatus,
+            actionLabel: string,
+            reason: string,
+            flagReason: string | null = null,
+            staleSyncPending = false,
+            staleReasonTypes: string[] = [],
+            isExplicitEntry = false,
+          ) => {
+            const prev = existingByMemberId.get(seasonMembershipId);
+            if (prev) {
+              let effectiveFlagReason = flagReason;
+              let effectiveStale = staleSyncPending;
+              let effectiveReasonTypes = staleReasonTypes;
+              let preservedHold = false;
+              let clearedHold = false;
+
+              if (prev.staleSyncPending && !staleSyncPending) {
+                if (isExplicitEntry && canClearMemberHold(seasonMembershipId)) {
+                  clearedHold = true;
+                  effectiveStale = false;
+                  effectiveFlagReason = null;
+                  effectiveReasonTypes = [];
+                } else {
+                  preservedHold = true;
+                  effectiveStale = true;
+                  effectiveFlagReason = prev.flagReason;
+                  effectiveReasonTypes =
+                    prev.staleReasonTypes && prev.staleReasonTypes.length > 0
+                      ? prev.staleReasonTypes
+                      : ['ACADEMIC_SYNC'];
+                }
+              } else if (staleSyncPending && prev.staleSyncPending) {
+                effectiveReasonTypes = Array.from(
+                  new Set([...(prev.staleReasonTypes ?? []), ...staleReasonTypes]),
+                );
+              }
+
+              const changed =
+                prev.status !== newStatus ||
+                (newStatus === 'ELIGIBLE_APPROVED' && prev.latestRosterRevisionId !== newRev!.id) ||
+                prev.flagReason !== effectiveFlagReason ||
+                prev.staleSyncPending !== effectiveStale;
+              if (!changed && !preservedHold) return;
+
+              await tx
+                .update(rosterEntries)
+                .set({
+                  status: newStatus,
+                  latestRosterRevisionId:
+                    newStatus === 'ELIGIBLE_APPROVED' ? newRev!.id : prev.latestRosterRevisionId,
+                  sourceRegisterRev:
+                    clearedHold || !preservedHold
+                      ? (run.academicRegisterRev ?? prev.sourceRegisterRev)
+                      : prev.sourceRegisterRev,
+                  flagReason: effectiveFlagReason,
+                  staleSyncPending: effectiveStale,
+                  staleReasonTypes: effectiveReasonTypes,
+                  version: prev.version + 1,
+                  updatedAt: now,
+                })
+                .where(eq(rosterEntries.id, prev.id));
+
+              if (clearedHold) {
+                await tx.insert(eligibilityReviewEvents).values({
+                  rosterEntryId: prev.id,
+                  driveRoleId: ctx.role.id,
+                  seasonMembershipId,
+                  previousStatus: prev.status,
+                  newStatus,
+                  action: 'STALE_HOLD_CLEARED_BY_REVALIDATED_IMPORT',
+                  actorUserId: auth.userId,
+                  actingRoleContext: auth.activeRoleContext,
+                  reason: `Hold cleared using ${run.handoffRunCode} (${run.sourceRevision}, reg rev=${run.academicRegisterRev ?? 'n/a'}, prepared=${run.asOf.toISOString()}).`,
+                  sourceRevision: run.sourceRevision,
+                  createdAt: now,
+                });
+              } else if (preservedHold) {
+                await tx.insert(eligibilityReviewEvents).values({
+                  rosterEntryId: prev.id,
+                  driveRoleId: ctx.role.id,
+                  seasonMembershipId,
+                  previousStatus: prev.status,
+                  newStatus,
+                  action: 'HOLD_PRESERVED_UNVERIFIED_SOURCE',
+                  actorUserId: auth.userId,
+                  actingRoleContext: auth.activeRoleContext,
+                  reason: `Unresolved review hold preserved during ${run.handoffRunCode}: uploaded source lacked verified provenance newer than current academic/offer state.`,
+                  sourceRevision: run.sourceRevision,
+                  createdAt: now,
+                });
+              } else if (prev.status !== newStatus) {
+                await tx.insert(eligibilityReviewEvents).values({
+                  rosterEntryId: prev.id,
+                  driveRoleId: ctx.role.id,
+                  seasonMembershipId,
+                  previousStatus: prev.status,
+                  newStatus,
+                  action: actionLabel,
+                  actorUserId: auth.userId,
+                  actingRoleContext: auth.activeRoleContext,
+                  reason,
+                  sourceRevision: run.sourceRevision,
+                  createdAt: now,
+                });
+              }
+            } else {
+              const [created] = await tx
+                .insert(rosterEntries)
+                .values({
+                  seasonId: ctx.drive.seasonId,
+                  driveRoleId: ctx.role.id,
+                  seasonMembershipId,
+                  status: newStatus,
+                  latestRosterRevisionId: newStatus === 'ELIGIBLE_APPROVED' ? newRev!.id : null,
+                  sourceRegisterRev: run.academicRegisterRev,
+                  flagReason,
+                  staleSyncPending,
+                  staleReasonTypes,
+                  createdAt: now,
+                  updatedAt: now,
+                })
+                .returning();
+              await tx.insert(eligibilityReviewEvents).values({
+                rosterEntryId: created!.id,
+                driveRoleId: ctx.role.id,
+                seasonMembershipId,
+                previousStatus: null,
+                newStatus,
+                action: actionLabel,
+                actorUserId: auth.userId,
+                actingRoleContext: auth.activeRoleContext,
+                reason,
+                sourceRevision: run.sourceRevision,
+                createdAt: now,
+              });
+            }
+          };
+
+          for (const e of entries) {
+            if (!e.seasonMembershipId) continue;
+            if (e.validationOutcome === 'OMITTED_FROM_NEW_LIST') {
+              await upsertStatus(
+                e.seasonMembershipId,
+                'ELIGIBLE_FLAGGED_FOR_REVIEW',
+                'FLAGGED_OMITTED_FROM_IMPORT',
+                `Omitted from ${run.handoffRunCode} (${run.sourceRevision}) — flagged for review, never auto-rejected.`,
+                `Omitted from ${run.handoffRunCode} (${run.sourceRevision})`,
+                true,
+                ['OMITTED_FROM_IMPORT'],
+                false,
+              );
+            } else if (e.validationOutcome === 'MATCHED_ELIGIBLE') {
+              if (e.verdict === 'ELIGIBLE') {
+                await upsertStatus(
+                  e.seasonMembershipId,
+                  'ELIGIBLE_APPROVED',
+                  `APPROVED_REV_${nextRevNo}`,
+                  `Approved in Roster Revision v${nextRevNo} (${run.handoffRunCode}).`,
+                  null,
+                  false,
+                  [],
+                  true,
+                );
+              } else if (e.verdict === 'NEEDS_REVIEW') {
+                await upsertStatus(
+                  e.seasonMembershipId,
+                  'NEEDS_REVIEW',
+                  'HELD_NEEDS_REVIEW',
+                  `Held for T&P review via ${run.handoffRunCode}.`,
+                  e.reasonCodes.join(', ') || 'Needs review',
+                  false,
+                  [],
+                  true,
+                );
+              } else if (e.verdict === 'INELIGIBLE') {
+                await upsertStatus(
+                  e.seasonMembershipId,
+                  'INELIGIBLE_INTERNAL',
+                  'RECORDED_INELIGIBLE_INTERNAL',
+                  `Internal ineligible verdict recorded via ${run.handoffRunCode}.`,
+                  e.reasonCodes.join(', ') || 'Explicit ineligible verdict',
+                  false,
+                  [],
+                  true,
+                );
+              }
+            }
+          }
+
+          await tx
+            .update(eligibilityHandoffRuns)
+            .set({ status: 'SUPERSEDED' })
+            .where(
+              and(
+                eq(eligibilityHandoffRuns.driveRoleId, ctx.role.id),
+                eq(eligibilityHandoffRuns.status, 'STAGED_PREVIEW'),
+                ne(eligibilityHandoffRuns.id, run.id),
+              ),
+            );
+
+          await tx
+            .update(eligibilityHandoffRuns)
+            .set({
+              status: 'APPROVED',
+              approvedByUserId: auth.userId,
+              approvedAt: now,
+            })
+            .where(eq(eligibilityHandoffRuns.id, run.id));
+
+          await tx
+            .update(driveRoles)
+            .set({
+              activeRosterRevisionNo: nextRevNo,
+              version: ctx.role.version + 1,
+              updatedAt: now,
+            })
+            .where(eq(driveRoles.id, ctx.role.id));
+
+          await tx.insert(auditEvents).values({
+            seasonId: ctx.drive.seasonId,
+            actorUserId: auth.userId,
+            actingRoleContext: auth.activeRoleContext,
+            effectiveDriveId: ctx.drive.id,
+            entityType: 'roster_revision',
+            entityId: newRev!.id,
+            action: 'ELIGIBILITY_ROSTER_APPROVED',
+            reason:
+              input.allowStaleOverride && input.staleOverrideReason
+                ? `Approved v${nextRevNo} with stale override: ${input.staleOverrideReason}`
+                : `Approved Roster Revision v${nextRevNo} from ${run.handoffRunCode} (zero automatic invitations sent).`,
+            metadataRedacted: {
+              revision_no: nextRevNo,
+              handoff_run_code: run.handoffRunCode,
+              import_mode: run.importMode,
+              approved_count: sortedApproved.length,
+              added_count: run.addedCount,
+              omitted_flagged_count: run.omittedFlaggedCount,
+              stale_override: Boolean(input.allowStaleOverride),
+              auto_invitations_sent: 0,
+            },
+            requestId,
+            occurredAt: now,
+          });
+
+          const updatedCtx: RoleAccessContext = {
+            ...ctx,
+            role: { ...ctx.role, activeRosterRevisionNo: nextRevNo },
+          };
+          const ws = await this.getWorkspaceReadWithCtx(tx, updatedCtx);
+          return { workspace: ws, revisionNo: nextRevNo, idempotentReplay: false };
+        }
         const nextRevNo = ctx.role.activeRosterRevisionNo + 1;
         const now = await this.getDbClock(tx);
-
-        // 1. Insert unfinalized roster_revision header (deferred trigger asserts finalized + exact count at commit)
         const [newRev] = await tx
           .insert(rosterRevisions)
           .values({
@@ -2170,185 +2857,23 @@ export class EligibilityService {
             sourceRevision: run.sourceRevision,
             sourcePreparedAt: run.asOf,
             academicRegisterRevAtApproval: run.academicRegisterRev,
-            normalizedSetHash,
-            approvedCount: sortedApproved.length,
-            addedCount: run.addedCount,
-            omittedFlaggedCount: run.omittedFlaggedCount,
-            isFinalized: false,
+            normalizedSetHash: sha256Hex(''),
+            approvedCount: 0,
+            addedCount: 0,
+            omittedFlaggedCount: 0,
+            isFinalized: true,
             approvedByUserId: auth.userId,
             approvedAt: now,
           })
           .returning();
-
-        // 2. Insert immutable roster_revision_members (chunked)
-        const CHUNK = 500;
-        for (let i = 0; i < sortedApproved.length; i += CHUNK) {
-          const batch = sortedApproved.slice(i, i + CHUNK);
-          await tx.insert(rosterRevisionMembers).values(
-            batch.map(([seasonMembershipId, rollNumberSnapshot]) => ({
-              rosterRevisionId: newRev!.id,
-              seasonId: ctx.drive.seasonId,
-              driveRoleId: ctx.role.id,
-              seasonMembershipId,
-              rollNumberSnapshot,
-            })),
-          );
-        }
-
-        // 3. Flip one-way finalization lock (false -> true)
-        await tx
-          .update(rosterRevisions)
-          .set({ isFinalized: true })
-          .where(eq(rosterRevisions.id, newRev!.id));
-
-        // 4. Upsert mutable roster_entries & append immutable eligibility_review_events
-        // Never deletes omitted rows; preserves existing applications & verified offers completely!
-        const upsertStatus = async (
-          seasonMembershipId: string,
-          newStatus: RosterEntryStatus,
-          actionLabel: string,
-          reason: string,
-          flagReason: string | null = null,
-          staleSyncPending = false,
-        ) => {
-          const prev = existingByMemberId.get(seasonMembershipId);
-          if (prev) {
-            const changed =
-              prev.status !== newStatus ||
-              prev.latestRosterRevisionId !== newRev!.id ||
-              prev.flagReason !== flagReason;
-            if (!changed) return;
-            await tx
-              .update(rosterEntries)
-              .set({
-                status: newStatus,
-                latestRosterRevisionId: newStatus === 'ELIGIBLE_APPROVED' ? newRev!.id : prev.latestRosterRevisionId,
-                sourceRegisterRev: run.academicRegisterRev ?? prev.sourceRegisterRev,
-                flagReason,
-                staleSyncPending,
-                version: prev.version + 1,
-                updatedAt: now,
-              })
-              .where(eq(rosterEntries.id, prev.id));
-            if (prev.status !== newStatus) {
-              await tx.insert(eligibilityReviewEvents).values({
-                rosterEntryId: prev.id,
-                driveRoleId: ctx.role.id,
-                seasonMembershipId,
-                previousStatus: prev.status,
-                newStatus,
-                action: actionLabel,
-                actorUserId: auth.userId,
-                actingRoleContext: auth.activeRoleContext,
-                reason,
-                createdAt: now,
-              });
-            }
-          } else {
-            const [created] = await tx
-              .insert(rosterEntries)
-              .values({
-                seasonId: ctx.drive.seasonId,
-                driveRoleId: ctx.role.id,
-                seasonMembershipId,
-                status: newStatus,
-                latestRosterRevisionId: newStatus === 'ELIGIBLE_APPROVED' ? newRev!.id : null,
-                sourceRegisterRev: run.academicRegisterRev,
-                flagReason,
-                staleSyncPending,
-                createdAt: now,
-                updatedAt: now,
-              })
-              .returning();
-            await tx.insert(eligibilityReviewEvents).values({
-              rosterEntryId: created!.id,
-              driveRoleId: ctx.role.id,
-              seasonMembershipId,
-              previousStatus: null,
-              newStatus,
-              action: actionLabel,
-              actorUserId: auth.userId,
-              actingRoleContext: auth.activeRoleContext,
-              reason,
-              createdAt: now,
-            });
-          }
-        };
-
-        for (const e of entries) {
-          if (!e.seasonMembershipId) continue;
-          if (e.validationOutcome === 'OMITTED_FROM_NEW_LIST') {
-            await upsertStatus(
-              e.seasonMembershipId,
-              'ELIGIBLE_FLAGGED_FOR_REVIEW',
-              'FLAGGED_OMITTED_FROM_IMPORT',
-              `Omitted from ${run.handoffRunCode} (${run.sourceRevision}) — flagged for review, never auto-rejected.`,
-              `Omitted from ${run.handoffRunCode} (${run.sourceRevision})`,
-              true,
-            );
-          } else if (e.validationOutcome === 'MATCHED_ELIGIBLE') {
-            if (e.verdict === 'ELIGIBLE') {
-              await upsertStatus(
-                e.seasonMembershipId,
-                'ELIGIBLE_APPROVED',
-                `APPROVED_REV_${nextRevNo}`,
-                `Approved in Roster Revision v${nextRevNo} (${run.handoffRunCode}).`,
-                null,
-                false,
-              );
-            } else if (e.verdict === 'NEEDS_REVIEW') {
-              await upsertStatus(
-                e.seasonMembershipId,
-                'NEEDS_REVIEW',
-                'HELD_NEEDS_REVIEW',
-                `Held for T&P review via ${run.handoffRunCode}.`,
-                e.reasonCodes.join(', ') || 'Needs review',
-                false,
-              );
-            } else if (e.verdict === 'INELIGIBLE') {
-              await upsertStatus(
-                e.seasonMembershipId,
-                'INELIGIBLE_INTERNAL',
-                'RECORDED_INELIGIBLE_INTERNAL',
-                `Internal ineligible verdict recorded via ${run.handoffRunCode}.`,
-                e.reasonCodes.join(', ') || 'Explicit ineligible verdict',
-                false,
-              );
-            }
-          }
-        }
-
-        // 5. Supersede any other open STAGED_PREVIEW runs for this role so stale tokens cannot race
         await tx
           .update(eligibilityHandoffRuns)
-          .set({ status: 'SUPERSEDED' })
-          .where(
-            and(
-              eq(eligibilityHandoffRuns.driveRoleId, ctx.role.id),
-              eq(eligibilityHandoffRuns.status, 'STAGED_PREVIEW'),
-              ne(eligibilityHandoffRuns.id, run.id),
-            ),
-          );
-
-        await tx
-          .update(eligibilityHandoffRuns)
-          .set({
-            status: 'APPROVED',
-            approvedByUserId: auth.userId,
-            approvedAt: now,
-          })
+          .set({ status: 'APPROVED', approvedByUserId: auth.userId, approvedAt: now })
           .where(eq(eligibilityHandoffRuns.id, run.id));
-
         await tx
           .update(driveRoles)
-          .set({
-            activeRosterRevisionNo: nextRevNo,
-            version: ctx.role.version + 1,
-            updatedAt: now,
-          })
+          .set({ activeRosterRevisionNo: nextRevNo, version: ctx.role.version + 1, updatedAt: now })
           .where(eq(driveRoles.id, ctx.role.id));
-
-        // 6. Redacted audit event — ZERO notifications / emails / pg-boss jobs emitted!
         await tx.insert(auditEvents).values({
           seasonId: ctx.drive.seasonId,
           actorUserId: auth.userId,
@@ -2357,29 +2882,14 @@ export class EligibilityService {
           entityType: 'roster_revision',
           entityId: newRev!.id,
           action: 'ELIGIBILITY_ROSTER_APPROVED',
-          reason:
-            input.allowStaleOverride && input.staleOverrideReason
-              ? `Approved v${nextRevNo} with stale override: ${input.staleOverrideReason}`
-              : `Approved Roster Revision v${nextRevNo} from ${run.handoffRunCode} (zero automatic invitations sent).`,
-          metadataRedacted: {
-            revision_no: nextRevNo,
-            handoff_run_code: run.handoffRunCode,
-            import_mode: run.importMode,
-            approved_count: sortedApproved.length,
-            added_count: run.addedCount,
-            omitted_flagged_count: run.omittedFlaggedCount,
-            stale_override: Boolean(input.allowStaleOverride),
-            auto_invitations_sent: 0,
-          },
+          reason: `Approved empty Roster Revision v${nextRevNo} from ${run.handoffRunCode}.`,
           requestId,
           occurredAt: now,
         });
-
-        const updatedCtx: RoleAccessContext = {
+        const ws = await this.getWorkspaceReadWithCtx(tx, {
           ...ctx,
           role: { ...ctx.role, activeRosterRevisionNo: nextRevNo },
-        };
-        const ws = await this.getWorkspaceReadWithCtx(tx, updatedCtx);
+        });
         return { workspace: ws, revisionNo: nextRevNo, idempotentReplay: false };
       }),
     );
@@ -2453,17 +2963,27 @@ export class EligibilityService {
 
     const counts = {
       eligibleApproved: 0,
+      eligibleReadyCount: 0,
+      staleSyncReviewCount: 0,
       omittedNeedsReview: 0,
       needsReview: 0,
       ineligibleInternal: 0,
       removedWithReason: 0,
     };
     for (const row of entryRows) {
-      if (row.entry.status === 'ELIGIBLE_APPROVED') counts.eligibleApproved += 1;
-      else if (row.entry.status === 'ELIGIBLE_FLAGGED_FOR_REVIEW') counts.omittedNeedsReview += 1;
-      else if (row.entry.status === 'NEEDS_REVIEW') counts.needsReview += 1;
-      else if (row.entry.status === 'INELIGIBLE_INTERNAL') counts.ineligibleInternal += 1;
-      else if (row.entry.status === 'ELIGIBLE_REMOVED_WITH_REASON') counts.removedWithReason += 1;
+      if (row.entry.status === 'ELIGIBLE_APPROVED') {
+        counts.eligibleApproved += 1;
+        if (row.entry.staleSyncPending) counts.staleSyncReviewCount += 1;
+        else counts.eligibleReadyCount += 1;
+      } else if (row.entry.status === 'ELIGIBLE_FLAGGED_FOR_REVIEW') {
+        counts.omittedNeedsReview += 1;
+      } else if (row.entry.status === 'NEEDS_REVIEW') {
+        counts.needsReview += 1;
+      } else if (row.entry.status === 'INELIGIBLE_INTERNAL') {
+        counts.ineligibleInternal += 1;
+      } else if (row.entry.status === 'ELIGIBLE_REMOVED_WITH_REASON') {
+        counts.removedWithReason += 1;
+      }
     }
     entryRows.sort((a, b) => a.rollNumber.localeCompare(b.rollNumber));
 
@@ -2492,6 +3012,7 @@ export class EligibilityService {
           : null,
         flagReason: r.entry.flagReason,
         staleSyncPending: r.entry.staleSyncPending,
+        staleReasonTypes: r.entry.staleReasonTypes ?? [],
         hasExistingApplication: appSet.has(r.entry.seasonMembershipId),
         updatedAt: r.entry.updatedAt.toISOString(),
       })),
@@ -2529,12 +3050,17 @@ export class EligibilityService {
           currentlyEligibleCount:
             r.status === 'STAGED_PREVIEW'
               ? counts.eligibleApproved
-              : r.retainedCount + r.omittedFlaggedCount,
+              : r.baselineEligibleCount,
+          retainedUnlistedCount:
+            r.status === 'STAGED_PREVIEW' ? undefined : r.retainedUnlistedCount,
+          explicitlyExcludedFromApprovedCount:
+            r.status === 'STAGED_PREVIEW' ? undefined : r.excludedFromApprovedCount,
           projectedApprovedCountOverride:
-            rev?.approvedCount ??
-            (r.importMode === 'INCREMENTAL' && r.status === 'STAGED_PREVIEW'
-              ? undefined
-              : r.validEligibleCount),
+            r.status === 'APPROVED'
+              ? (rev?.approvedCount ?? r.projectedApprovedCount)
+              : (r.importMode === 'INCREMENTAL' && r.status === 'STAGED_PREVIEW'
+                  ? undefined
+                  : r.validEligibleCount),
         });
       }),
     };
@@ -2712,17 +3238,22 @@ export class EligibilityService {
         .filter((r) => !targetSet.has(r))
         .sort();
 
+      // A07: Restrict internal classification buckets strictly to authorized managers (`canManage`).
+      // Read-only / unassigned / VIEW_ONLY viewers receive neutral `removedFromSetRolls` only.
+      const internalClassificationsRedacted = !ctx.canManage;
       const explicitlyExcludedRolls: string[] = [];
       const heldForReviewRolls: string[] = [];
       const omittedFlaggedRolls: string[] = [];
-      for (const roll of removedFromSetRolls) {
-        const ev = targetEntryByRoll.get(roll);
-        if (ev && ev.outcome === 'MATCHED_ELIGIBLE' && ev.verdict === 'INELIGIBLE') {
-          explicitlyExcludedRolls.push(roll);
-        } else if (ev && ev.outcome === 'MATCHED_ELIGIBLE' && ev.verdict === 'NEEDS_REVIEW') {
-          heldForReviewRolls.push(roll);
-        } else {
-          omittedFlaggedRolls.push(roll);
+      if (!internalClassificationsRedacted) {
+        for (const roll of removedFromSetRolls) {
+          const ev = targetEntryByRoll.get(roll);
+          if (ev && ev.outcome === 'MATCHED_ELIGIBLE' && ev.verdict === 'INELIGIBLE') {
+            explicitlyExcludedRolls.push(roll);
+          } else if (ev && ev.outcome === 'MATCHED_ELIGIBLE' && ev.verdict === 'NEEDS_REVIEW') {
+            heldForReviewRolls.push(roll);
+          } else {
+            omittedFlaggedRolls.push(roll);
+          }
         }
       }
 
@@ -2744,6 +3275,7 @@ export class EligibilityService {
         omittedFlaggedRolls,
         heldForReviewRolls,
         removedFromSetRolls,
+        internalClassificationsRedacted,
         unchangedCount,
         totalTargetMembers: filteredMembers.length,
         page,

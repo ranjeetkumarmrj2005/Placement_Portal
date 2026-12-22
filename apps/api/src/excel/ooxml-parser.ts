@@ -160,6 +160,7 @@ function parseSheetRows(
   xml: string,
   sharedStrings: string[],
   maxDataRows: number,
+  maxColumns: number,
 ): ParsedWorksheetRow[] {
   const rows: ParsedWorksheetRow[] = [];
   const rowRe = /<(?:[A-Za-z0-9_]+:)?row\s([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?row>/g;
@@ -180,7 +181,13 @@ function parseSheetRows(
       const cInner = cm[2] ?? '';
       const ref = attr(cAttrs, 'r') ?? '';
       const colIndex = ref ? colRefToIndex(ref) : fallbackCol;
-      if (colIndex < 0 || colIndex > 128) continue;
+      if (colIndex < 0) {
+        throw new ExcelSecurityError(
+          'INVALID_CELL_REFERENCE',
+          `Worksheet row ${rowNum} contains an invalid cell column reference "${ref}".`,
+          422,
+        );
+      }
       fallbackCol = colIndex + 1;
 
       const t = attr(cAttrs, 't');
@@ -226,6 +233,14 @@ function parseSheetRows(
       }
 
       if (kind !== 'empty' || isFormula) {
+        // A14: Never silently drop populated or formula cells beyond column limit.
+        if (colIndex >= maxColumns) {
+          throw new ExcelSecurityError(
+            'EXCEL_COLUMN_LIMIT_EXCEEDED',
+            `Worksheet row ${rowNum} contains populated data in column ${colIndex + 1}, exceeding the supported limit of ${maxColumns} columns. Remove extra columns and upload again.`,
+            422,
+          );
+        }
         cells.set(colIndex, {
           colIndex,
           kind,
@@ -315,7 +330,7 @@ async function extractSafeWorkbookSheet(
   if (metaSheet) {
     const metaBuf = entries.get(metaSheet.targetPath);
     if (metaBuf) {
-      const mRows = parseSheetRows(metaBuf.toString('utf8'), sharedStrings, 100);
+      const mRows = parseSheetRows(metaBuf.toString('utf8'), sharedStrings, 100, 16);
       for (const mr of mRows) {
         const kCell = mr.cells.get(0);
         const vCell = mr.cells.get(1);
@@ -385,7 +400,13 @@ async function extractSafeWorkbookSheet(
     );
   }
 
-  const allRows = parseSheetRows(sheetBuf.toString('utf8'), sharedStrings, limits.maxDataRows);
+  const maxColumns = limits.maxColumns ?? 256;
+  const allRows = parseSheetRows(
+    sheetBuf.toString('utf8'),
+    sharedStrings,
+    limits.maxDataRows,
+    maxColumns,
+  );
   if (allRows.length === 0) {
     throw new ExcelSecurityError(
       'EXCEL_EMPTY_SHEET',
@@ -423,19 +444,94 @@ export async function parseEligibilityWorkbookDirect(
     });
 
   // Locate header row (first row containing a recognized "Roll Number" header)
+  // A01 / A14: Strictly reject duplicate/aliased canonical headers, formula headers,
+  // unsupported populated columns, and headerless populated data columns.
   let headerRowIdx = -1;
   let columnMap: ParsedEligibilityWorkbook['columnMap'] | null = null;
   for (let i = 0; i < Math.min(allRows.length, 5); i += 1) {
     const row = allRows[i]!;
     const candidate: Partial<ParsedEligibilityWorkbook['columnMap']> = {};
-    for (const [colIdx, cell] of row.cells.entries()) {
-      if (cell.kind !== 'string' || cell.isFormula) continue;
-      const key = matchHeaderKey(cell.rawValue);
-      if (key !== null && candidate[key] === undefined) {
-        candidate[key] = colIdx;
+    const seenByKey = new Map<string, { header: string; colIdx: number }>();
+    const recognizedCols = new Set<number>();
+    const unsupportedHeaders: Array<{ header: string; colIdx: number }> = [];
+    let duplicateError: { key: string; first: { header: string; colIdx: number }; second: { header: string; colIdx: number } } | null = null;
+    let formulaHeaderCol: number | null = null;
+    let invalidHeaderType: { colIdx: number; kind: string } | null = null;
+
+    const sortedCols = Array.from(row.cells.keys()).sort((a, b) => a - b);
+    for (const colIdx of sortedCols) {
+      const cell = row.cells.get(colIdx)!;
+      if (cell.isFormula) {
+        formulaHeaderCol = colIdx;
+        continue;
+      }
+      if (cell.kind !== 'string') {
+        invalidHeaderType = { colIdx, kind: cell.kind };
+        continue;
+      }
+      const rawHeader = cell.rawValue.trim();
+      if (!rawHeader) continue;
+      const key = matchHeaderKey(rawHeader);
+      if (key !== null) {
+        const prev = seenByKey.get(key);
+        if (prev && !duplicateError) {
+          duplicateError = { key, first: prev, second: { header: rawHeader, colIdx } };
+        } else {
+          seenByKey.set(key, { header: rawHeader, colIdx });
+          candidate[key] = colIdx;
+          recognizedCols.add(colIdx);
+        }
+      } else {
+        unsupportedHeaders.push({ header: rawHeader, colIdx });
       }
     }
     if (candidate.rollNumber !== undefined) {
+      if (formulaHeaderCol !== null) {
+        throw new ExcelSecurityError(
+          'EXCEL_HEADER_FORMULA_FORBIDDEN',
+          `Header cell in column ${formulaHeaderCol + 1} contains a formula, which is not permitted.`,
+          422,
+        );
+      }
+      if (invalidHeaderType !== null) {
+        throw new ExcelSecurityError(
+          'EXCEL_INVALID_HEADER_TYPE',
+          `Header cell in column ${invalidHeaderType.colIdx + 1} must be text (found ${invalidHeaderType.kind}).`,
+          422,
+        );
+      }
+      if (duplicateError) {
+        throw new ExcelSecurityError(
+          'EXCEL_DUPLICATE_HEADER',
+          `Duplicate or aliased column headers for "${duplicateError.key}": "${duplicateError.first.header}" (column ${duplicateError.first.colIdx + 1}) and "${duplicateError.second.header}" (column ${duplicateError.second.colIdx + 1}). Remove the duplicate column and upload again.`,
+          422,
+        );
+      }
+      if (unsupportedHeaders.length > 0) {
+        const desc = unsupportedHeaders
+          .slice(0, 5)
+          .map((u) => `"${u.header}" (column ${u.colIdx + 1})`)
+          .join(', ');
+        throw new ExcelSecurityError(
+          'EXCEL_UNSUPPORTED_HEADER',
+          `Unsupported column ${unsupportedHeaders.length === 1 ? 'header' : 'headers'} found: ${desc}. Download the standardized eligibility template and remove extra columns.`,
+          422,
+        );
+      }
+      // Also block populated data cells under blank/missing headers
+      for (const dr of allRows.slice(i + 1)) {
+        for (const [cIdx, dCell] of dr.cells.entries()) {
+          if (!recognizedCols.has(cIdx) && (dCell.kind !== 'empty' || dCell.isFormula)) {
+            if (dCell.rawValue.trim() !== '' || dCell.isFormula) {
+              throw new ExcelSecurityError(
+                'EXCEL_UNHEADERED_COLUMN',
+                `Row ${dr.excelRowNumber} contains populated data in column ${cIdx + 1}, which has no recognized column header. Remove extra data columns before uploading.`,
+                422,
+              );
+            }
+          }
+        }
+      }
       headerRowIdx = i;
       columnMap = candidate as ParsedEligibilityWorkbook['columnMap'];
       break;
@@ -500,11 +596,27 @@ export async function parseAcademicRegisterWorkbookDirect(
   for (let i = 0; i < Math.min(allRows.length, 5); i += 1) {
     const row = allRows[i]!;
     const candidate: Partial<Record<RegisterSyncColumnKey, number>> = {};
+    const seenByKey = new Map<string, { header: string; colIdx: number }>();
     const bad: ParsedRegisterSyncWorkbook['unauthorizedHeaders'] = [];
-    for (const [colIdx, cell] of row.cells.entries()) {
-      if (cell.kind !== 'string' || cell.isFormula) continue;
+    const headerCols = new Set<number>();
+    let duplicateError: { key: string; first: { header: string; colIdx: number }; second: { header: string; colIdx: number } } | null = null;
+    let formulaHeaderCol: number | null = null;
+    let invalidHeaderType: { colIdx: number; kind: string } | null = null;
+
+    const sortedCols = Array.from(row.cells.keys()).sort((a, b) => a - b);
+    for (const colIdx of sortedCols) {
+      const cell = row.cells.get(colIdx)!;
+      if (cell.isFormula) {
+        formulaHeaderCol = colIdx;
+        continue;
+      }
+      if (cell.kind !== 'string') {
+        invalidHeaderType = { colIdx, kind: cell.kind };
+        continue;
+      }
       const rawHeader = cell.rawValue.trim();
       if (!rawHeader) continue;
+      headerCols.add(colIdx);
       const norm = normalizeHeader(rawHeader);
       if ((PLACED_DERIVED_FORBIDDEN_HEADERS as readonly string[]).some((h) => normalizeHeader(h) === norm)) {
         bad.push({ header: rawHeader, reason: 'PLACED_DERIVED' });
@@ -516,12 +628,52 @@ export async function parseAcademicRegisterWorkbookDirect(
       }
       const key = matchRegisterHeaderKey(rawHeader);
       if (key !== null) {
-        if (candidate[key] === undefined) candidate[key] = colIdx;
+        const prev = seenByKey.get(key);
+        if (prev && !duplicateError) {
+          duplicateError = { key, first: prev, second: { header: rawHeader, colIdx } };
+        } else {
+          seenByKey.set(key, { header: rawHeader, colIdx });
+          candidate[key] = colIdx;
+        }
       } else {
         bad.push({ header: rawHeader, reason: 'UNAUTHORIZED' });
       }
     }
     if (candidate.rollNumber !== undefined) {
+      if (formulaHeaderCol !== null) {
+        throw new ExcelSecurityError(
+          'EXCEL_HEADER_FORMULA_FORBIDDEN',
+          `Header cell in column ${formulaHeaderCol + 1} contains a formula, which is not permitted.`,
+          422,
+        );
+      }
+      if (invalidHeaderType !== null) {
+        throw new ExcelSecurityError(
+          'EXCEL_INVALID_HEADER_TYPE',
+          `Header cell in column ${invalidHeaderType.colIdx + 1} must be text (found ${invalidHeaderType.kind}).`,
+          422,
+        );
+      }
+      if (duplicateError) {
+        throw new ExcelSecurityError(
+          'EXCEL_DUPLICATE_HEADER',
+          `Duplicate or aliased column headers for "${duplicateError.key}": "${duplicateError.first.header}" (column ${duplicateError.first.colIdx + 1}) and "${duplicateError.second.header}" (column ${duplicateError.second.colIdx + 1}). Remove the duplicate column and upload again.`,
+          422,
+        );
+      }
+      for (const dr of allRows.slice(i + 1)) {
+        for (const [cIdx, dCell] of dr.cells.entries()) {
+          if (!headerCols.has(cIdx) && (dCell.kind !== 'empty' || dCell.isFormula)) {
+            if (dCell.rawValue.trim() !== '' || dCell.isFormula) {
+              throw new ExcelSecurityError(
+                'EXCEL_UNHEADERED_COLUMN',
+                `Row ${dr.excelRowNumber} contains populated data in column ${cIdx + 1}, which has no header. Remove extra data columns before uploading.`,
+                422,
+              );
+            }
+          }
+        }
+      }
       headerRowIdx = i;
       columnMap = candidate as ParsedRegisterSyncWorkbook['columnMap'];
       unauthorizedHeaders = bad;

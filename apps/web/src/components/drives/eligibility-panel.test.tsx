@@ -171,6 +171,8 @@ const sampleWorkspace: RoleEligibilityWorkspaceView = {
   isReadOnlyCrossDrive: false,
   counts: {
     eligibleApproved: 3,
+    eligibleReadyCount: 2,
+    staleSyncReviewCount: 1,
     omittedNeedsReview: 1,
     needsReview: 1,
     ineligibleInternal: 1,
@@ -187,6 +189,7 @@ const sampleWorkspace: RoleEligibilityWorkspaceView = {
       latestRevisionNo: 2,
       flagReason: null,
       staleSyncPending: false,
+      staleReasonTypes: [],
       hasExistingApplication: true,
       updatedAt: '2026-12-21T10:00:00.000Z',
     },
@@ -200,6 +203,7 @@ const sampleWorkspace: RoleEligibilityWorkspaceView = {
       latestRevisionNo: null,
       flagReason: 'BACKLOG_CHECK',
       staleSyncPending: false,
+      staleReasonTypes: [],
       hasExistingApplication: false,
       updatedAt: '2026-12-21T10:00:00.000Z',
     },
@@ -213,6 +217,7 @@ const sampleWorkspace: RoleEligibilityWorkspaceView = {
       latestRevisionNo: null,
       flagReason: 'OFFER_LIMIT_REVIEW',
       staleSyncPending: false,
+      staleReasonTypes: [],
       hasExistingApplication: false,
       updatedAt: '2026-12-21T10:00:00.000Z',
     },
@@ -254,6 +259,7 @@ const sampleCompare: RosterRevisionComparisonView = {
   omittedFlaggedRolls: ['26DEMO002'],
   heldForReviewRolls: ['26DEMO006'],
   removedFromSetRolls: ['26DEMO002', '26DEMO006', '26DEMO007'],
+  internalClassificationsRedacted: false,
   unchangedCount: 2,
   totalTargetMembers: 2,
   page: 1,
@@ -357,5 +363,45 @@ describe('EligibilityPanel (Task 5.2a focused review refinements)', () => {
       screen.getByText(/self-reported and does/i),
     ).toBeInTheDocument();
     expect(screen.getByLabelText(/Policy Reference/i)).toBeInTheDocument();
+  });
+
+  it('distinguishes historically approved rows needing revalidation (A11) and redacts comparison labels for read-only viewers (A07)', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/revisions/2/compare')) {
+        return ok({
+          ...sampleCompare,
+          explicitlyExcludedRolls: [],
+          omittedFlaggedRolls: [],
+          heldForReviewRolls: [],
+          internalClassificationsRedacted: true,
+        });
+      }
+      return ok({
+        ...sampleWorkspace,
+        canManage: false,
+        isReadOnlyCrossDrive: true,
+        counts: { ...sampleWorkspace.counts!, ineligibleInternal: 0, staleSyncReviewCount: 1 },
+        rosterEntries: [
+          {
+            ...sampleWorkspace.rosterEntries[0]!,
+            staleSyncPending: true,
+            staleReasonTypes: ['ACADEMIC_SYNC'],
+            flagReason: 'Academic record updated by RS-1 — review required',
+          },
+        ],
+      });
+    });
+
+    render(<EligibilityPanel drive={{ ...baseDrive, canManage: false }} csrfToken="csrf-1" />);
+    expect((await screen.findAllByText('Needs Revalidation')).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/1 needing revalidation/i)).toBeInTheDocument();
+    expect(screen.getAllByText('Academic Register Update').length).toBeGreaterThanOrEqual(1);
+
+    await user.click(screen.getByRole('button', { name: /Eligibility History/i }));
+    await user.click(screen.getByRole('button', { name: /Compare/i }));
+    expect(await screen.findByText(/Left Approved Set \(3\)/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Explicitly Excluded/i)).not.toBeInTheDocument();
   });
 });

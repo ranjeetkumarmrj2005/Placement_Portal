@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import {
+  ACADEMIC_VALIDATION_BOUNDS,
   CancelRegisterSyncRequestSchema,
   ConfirmRegisterSyncRequestSchema,
   formatAcademicFieldValue,
@@ -396,12 +397,14 @@ export class RegisterSyncService {
       season_id: string;
       student_count: string;
       max_reg_rev: string;
+      acad_change_seq: string;
       open_corr_count: string;
     }>(sql`
       SELECT
         ps."id" AS season_id,
         COUNT(DISTINCT sm."id")::text AS student_count,
         COALESCE(MAX(sp."register_revision"), 0)::text AS max_reg_rev,
+        ps."academic_change_seq"::text AS acad_change_seq,
         (
           SELECT COUNT(*)::text
           FROM "app"."academic_correction_requests" acr
@@ -423,6 +426,7 @@ export class RegisterSyncService {
         status: s.status,
         studentCount: Number(st?.student_count ?? '0'),
         maxRegisterRevision: Number(st?.max_reg_rev ?? '0'),
+        academicChangeSeq: Number(st?.acad_change_seq ?? '0'),
         openCorrectionCount: Number(st?.open_corr_count ?? '0'),
       };
     });
@@ -436,6 +440,10 @@ export class RegisterSyncService {
   ): RegisterSyncBatchSummaryView {
     const stager = userById.get(batch.stagedByUserId);
     const confirmer = batch.confirmedByUserId ? userById.get(batch.confirmedByUserId) : undefined;
+    const appliedCounts =
+      batch.appliedSummaryCounts && typeof batch.appliedSummaryCounts === 'object'
+        ? parseCounts(batch.appliedSummaryCounts)
+        : null;
     return {
       id: batch.id,
       batchCode: batch.batchCode,
@@ -449,9 +457,13 @@ export class RegisterSyncService {
       expectedBaseRevision: batch.expectedBaseRevision,
       status: batch.status as RegisterSyncBatchStatus,
       staleWarning: batch.staleWarning,
+      externalSourceRegressed: batch.externalSourceRegressed,
+      staleOverrideApplied: batch.staleOverrideApplied,
+      staleOverrideReason: batch.staleOverrideReason,
       staleReasons: batch.staleReasons ?? [],
       errorSummary: batch.errorSummary,
-      counts: parseCounts(batch.summaryCounts),
+      counts: appliedCounts ?? parseCounts(batch.summaryCounts),
+      appliedCounts,
       stagedByName: stager?.fullName ?? 'Former Admin',
       stagedByCode: stager?.canonicalCode ?? 'UNKNOWN',
       confirmedByName: confirmer?.fullName ?? null,
@@ -838,6 +850,9 @@ export class RegisterSyncService {
           normalizedRollNumber: string;
           seasonMembershipId: string | null;
           expectedStudentRegisterRev: number | null;
+          expectedHasProfile: boolean;
+          expectedProgrammeBranch: string | null;
+          hasPopulatedInputs: boolean;
           uploadedFullName: string | null;
           validationOutcome: RegisterSyncValidationOutcome;
           severity: RegisterSyncSeverity;
@@ -869,6 +884,9 @@ export class RegisterSyncService {
             normalizedRollNumber: normRoll.slice(0, 40),
             seasonMembershipId: memId,
             expectedStudentRegisterRev: expectedRev,
+            expectedHasProfile: false,
+            expectedProgrammeBranch: null,
+            hasPopulatedInputs: false,
             uploadedFullName: uploadedName,
             validationOutcome: outcome,
             severity: 'BLOCKING_ERROR',
@@ -1048,49 +1066,49 @@ export class RegisterSyncService {
             cm[k] !== undefined ? row.cells.get(cm[k]!) : undefined;
 
           const branchP = parseStrictText(cellAt('programmeBranch'), 'Branch', 80);
-          const semNoP = parseOptionalInt(cellAt('semesterNumber'), 'Latest Semester', 1, maxSem);
-          const semCgpaP = parseOptionalDecimal(cellAt('semesterCgpa'), 'Semester CGPA', 10);
+          const semNoP = parseOptionalInt(cellAt('semesterNumber'), 'Latest Semester', ACADEMIC_VALIDATION_BOUNDS.minSemester, maxSem);
+          const semCgpaP = parseOptionalDecimal(cellAt('semesterCgpa'), 'Semester CGPA', ACADEMIC_VALIDATION_BOUNDS.maxCgpa10);
           const backlogP = parseOptionalBool(cellAt('hasActiveBacklog'), 'Active Backlog');
-          const tenthYrP = parseOptionalInt(cellAt('tenthPassingYear'), '10th Passing Year', 1995, 2100);
+          const tenthYrP = parseOptionalInt(cellAt('tenthPassingYear'), '10th Passing Year', ACADEMIC_VALIDATION_BOUNDS.minPassingYear, 2100);
           const tenthScScaleP = parseOptionalScale(cellAt('tenthScoreScale'), '10th Score Scale');
           const tenthScoreP = parseOptionalDecimal(
             cellAt('tenthScore'),
             '10th Score',
             tenthScScaleP.ok && tenthScScaleP.value === 'CGPA_10'
-              ? 10
+              ? ACADEMIC_VALIDATION_BOUNDS.maxCgpa10
               : tenthScScaleP.ok && tenthScScaleP.value === 'CGPA_4'
-                ? 4
-                : 100,
+                ? ACADEMIC_VALIDATION_BOUNDS.maxCgpa4
+                : ACADEMIC_VALIDATION_BOUNDS.maxPercentage,
           );
-          const tenthBoardP = parseStrictText(cellAt('tenthBoard'), '10th Board', 120);
-          const twelfthYrP = parseOptionalInt(cellAt('twelfthPassingYear'), '12th Passing Year', 1997, 2102);
+          const tenthBoardP = parseStrictText(cellAt('tenthBoard'), '10th Board', ACADEMIC_VALIDATION_BOUNDS.maxShortFieldLength);
+          const twelfthYrP = parseOptionalInt(cellAt('twelfthPassingYear'), '12th Passing Year', ACADEMIC_VALIDATION_BOUNDS.minPassingYear + ACADEMIC_VALIDATION_BOUNDS.maxPassingYearOffset, 2102);
           const twelfthScScaleP = parseOptionalScale(cellAt('twelfthScoreScale'), '12th Score Scale');
           const twelfthScoreP = parseOptionalDecimal(
             cellAt('twelfthScore'),
             '12th Score',
             twelfthScScaleP.ok && twelfthScScaleP.value === 'CGPA_10'
-              ? 10
+              ? ACADEMIC_VALIDATION_BOUNDS.maxCgpa10
               : twelfthScScaleP.ok && twelfthScScaleP.value === 'CGPA_4'
-                ? 4
-                : 100,
+                ? ACADEMIC_VALIDATION_BOUNDS.maxCgpa4
+                : ACADEMIC_VALIDATION_BOUNDS.maxPercentage,
           );
-          const twelfthBoardP = parseStrictText(cellAt('twelfthBoard'), '12th Board', 120);
+          const twelfthBoardP = parseStrictText(cellAt('twelfthBoard'), '12th Board', ACADEMIC_VALIDATION_BOUNDS.maxShortFieldLength);
           const isPwdP = parseOptionalBool(cellAt('isPwd'), 'Is PwD');
           const ugBranchP = parseStrictText(cellAt('ugBranch'), 'Prior B.Tech Branch (M.Tech only)', 80);
-          const ugYrP = parseOptionalInt(cellAt('ugPassingYear'), 'Prior B.Tech Passing Year (M.Tech only)', 1995, 2100);
+          const ugYrP = parseOptionalInt(cellAt('ugPassingYear'), 'Prior B.Tech Passing Year (M.Tech only)', ACADEMIC_VALIDATION_BOUNDS.minPassingYear, 2100);
           const ugInstP = parseStrictText(cellAt('ugInstitutionName'), 'Prior B.Tech Institution Name (M.Tech only)', 150);
           const ugScaleP = parseOptionalScale(cellAt('ugScoreScale'), 'Prior B.Tech Score Scale (M.Tech only)');
           const ugCgpaP = parseOptionalDecimal(
             cellAt('ugCgpa'),
             'Prior B.Tech CGPA (M.Tech only)',
             ugScaleP.ok && ugScaleP.value === 'PERCENTAGE'
-              ? 100
+              ? ACADEMIC_VALIDATION_BOUNDS.maxPercentage
               : ugScaleP.ok && ugScaleP.value === 'CGPA_4'
-                ? 4
-                : 10,
+                ? ACADEMIC_VALIDATION_BOUNDS.maxCgpa4
+                : ACADEMIC_VALIDATION_BOUNDS.maxCgpa10,
           );
           const workExpP = parseStrictText(cellAt('postUgWorkExperience'), 'Post-UG Work Experience', 250);
-          const gapsP = parseOptionalInt(cellAt('academicGaps'), 'Academic Gaps', 0, 20);
+          const gapsP = parseOptionalInt(cellAt('academicGaps'), 'Academic Gaps', ACADEMIC_VALIDATION_BOUNDS.minAcademicGaps, ACADEMIC_VALIDATION_BOUNDS.maxAcademicGaps);
 
           const allParsed = [
             branchP, semNoP, semCgpaP, backlogP,
@@ -1098,6 +1116,9 @@ export class RegisterSyncService {
             twelfthYrP, twelfthScScaleP, twelfthScoreP, twelfthBoardP,
             isPwdP, ugBranchP, ugYrP, ugInstP, ugScaleP, ugCgpaP, workExpP, gapsP,
           ];
+          const hasPopulatedInputs = allParsed.some(
+            (r) => r.ok && r.value !== null && r.value !== '',
+          );
           const firstErr = allParsed.find((r) => !r.ok);
           if (firstErr && !firstErr.ok) {
             pushError(
@@ -1487,6 +1508,9 @@ export class RegisterSyncService {
               normalizedRollNumber: normRoll,
               seasonMembershipId: member.id,
               expectedStudentRegisterRev: p?.registerRevision ?? 0,
+              expectedHasProfile: Boolean(p),
+              expectedProgrammeBranch: member.programmeBranch,
+              hasPopulatedInputs,
               uploadedFullName: nameCheck.value,
               validationOutcome: 'SELF_CONFLICT_BLOCKED',
               severity: 'BLOCKING_ERROR',
@@ -1510,6 +1534,9 @@ export class RegisterSyncService {
               normalizedRollNumber: normRoll,
               seasonMembershipId: member.id,
               expectedStudentRegisterRev: p?.registerRevision ?? 0,
+              expectedHasProfile: Boolean(p),
+              expectedProgrammeBranch: member.programmeBranch,
+              hasPopulatedInputs,
               uploadedFullName: nameCheck.value,
               validationOutcome: 'CORRECTION_CONFLICT',
               severity: 'BLOCKING_ERROR',
@@ -1532,6 +1559,9 @@ export class RegisterSyncService {
             normalizedRollNumber: normRoll,
             seasonMembershipId: member.id,
             expectedStudentRegisterRev: p?.registerRevision ?? 0,
+            expectedHasProfile: Boolean(p),
+            expectedProgrammeBranch: member.programmeBranch,
+            hasPopulatedInputs,
             uploadedFullName: nameCheck.value,
             validationOutcome: hasChanges ? 'MATCHED_CHANGED' : 'MATCHED_UNCHANGED',
             severity: hasChanges && mRoles.length > 0 ? 'WARNING' : 'OK',
@@ -1572,19 +1602,57 @@ export class RegisterSyncService {
         }
 
         const staleReasons: string[] = [];
+        let externalSourceRegressed = false;
         const latestConfirmed = latestConfirmedBatches[0];
         if (latestConfirmed?.asOf && asOf.getTime() < latestConfirmed.asOf.getTime()) {
+          externalSourceRegressed = true;
           staleReasons.push(
             `Uploaded preparation timestamp (${asOf.toISOString()}) is older than the last applied register sync (${latestConfirmed.asOf.toISOString()}).`,
           );
         }
         if (effectiveAcademicRev !== null && effectiveAcademicRev < maxLiveRegRev) {
+          externalSourceRegressed = true;
           staleReasons.push(
-            `Declared academic register revision (${effectiveAcademicRev}) is older than the current live student record revision (${maxLiveRegRev}).`,
+            `Declared academic register revision (${effectiveAcademicRev}) is older than the current highest verified student record revision (${maxLiveRegRev}).`,
           );
+        }
+        // Per-student external regression check for lower-revision targeted students (A02)
+        let perStudentRegressedCount = 0;
+        if (effectiveAcademicRev !== null) {
+          for (const e of stagedEntries) {
+            if (e.hasChanges && (e.expectedStudentRegisterRev ?? 0) > effectiveAcademicRev) {
+              perStudentRegressedCount += 1;
+            }
+          }
+          if (perStudentRegressedCount > 0) {
+            externalSourceRegressed = true;
+            staleReasons.push(
+              `Declared academic register revision (${effectiveAcademicRev}) is older than the current verified revision of ${perStudentRegressedCount} targeted ${perStudentRegressedCount === 1 ? 'student' : 'students'}.`,
+            );
+          }
+        }
+        // Flag missing external provenance when overwriting previously synced student records
+        if (!asOfCandidate && effectiveAcademicRev === null) {
+          const overwritingSynced = stagedEntries.some(
+            (e) => e.hasChanges && (e.expectedStudentRegisterRev ?? 0) > 0,
+          );
+          if (overwritingSynced) {
+            staleReasons.push(
+              'No external preparation timestamp or register revision was provided for rows updating previously verified records. Verify source freshness before applying.',
+            );
+          }
         }
         const staleWarning = staleReasons.length > 0;
         if (staleWarning) counts.warningCount += 1;
+
+        // A06: Deterministic hash of exact affected (driveRoleId, seasonMembershipId) pairs at stage time
+        const affectedPairs = new Set<string>();
+        for (const e of stagedEntries) {
+          if (e.hasChanges && e.seasonMembershipId) {
+            for (const rid of e.affectedRoleIds) affectedPairs.add(`${rid}:${e.seasonMembershipId}`);
+          }
+        }
+        const affectedRolesHash = sha256Hex(Array.from(affectedPairs).sort().join('|'));
 
         const status: RegisterSyncBatchStatus =
           counts.blockingErrorCount > 0 ? 'REJECTED' : 'STAGED_PREVIEW';
@@ -1615,8 +1683,10 @@ export class RegisterSyncService {
             expectedBaseRevision: maxLiveRegRev,
             previewTokenSha256: previewToken ? sha256Hex(previewToken) : null,
             staleWarning,
+            externalSourceRegressed,
             staleReasons,
             errorSummary,
+            affectedRolesHash,
             affectedDriveIds: Array.from(affectedDriveIdsSet),
             affectedDriveRoleIds: Array.from(affectedRoleIdsSet),
             stagedByUserId: auth.userId,
@@ -1628,7 +1698,7 @@ export class RegisterSyncService {
           .returning();
 
         // Chunked insert for large cohorts (10,000 rows safe)
-        const CHUNK = 500;
+        const CHUNK = ACADEMIC_VALIDATION_BOUNDS.chunkInsertSize;
         for (let i = 0; i < stagedEntries.length; i += CHUNK) {
           const slice = stagedEntries.slice(i, i + CHUNK);
           await tx.insert(registerSyncEntries).values(
@@ -1640,6 +1710,9 @@ export class RegisterSyncService {
               normalizedRollNumber: e.normalizedRollNumber,
               seasonMembershipId: e.seasonMembershipId,
               expectedStudentRegisterRev: e.expectedStudentRegisterRev,
+              expectedHasProfile: e.expectedHasProfile,
+              expectedProgrammeBranch: e.expectedProgrammeBranch,
+              hasPopulatedInputs: e.hasPopulatedInputs,
               uploadedFullName: e.uploadedFullName,
               validationOutcome: e.validationOutcome,
               severity: e.severity,
@@ -1838,9 +1911,95 @@ export class RegisterSyncService {
     });
 
     const counts = parseCounts(batch.summaryCounts);
+    const currentSeasonAcademicChangeSeq = season?.academicChangeSeq ?? 0;
+
+    // A05 / A06: Check BOTH per-row revisions/profiles/branches for ALL populated matched rows
+    // (including previously unchanged rows!) AND live affected-drive roster set hash.
+    const populatedMemberIds = Array.from(
+      new Set(
+        entryRows
+          .filter((r) => (r.entry.hasPopulatedInputs || r.entry.hasChanges) && r.entry.seasonMembershipId !== null)
+          .map((r) => r.entry.seasonMembershipId!),
+      ),
+    );
+    const changedMemberIdsForPreview = Array.from(
+      new Set(
+        entryRows
+          .filter((r) => r.entry.hasChanges && r.entry.seasonMembershipId !== null)
+          .map((r) => r.entry.seasonMembershipId!),
+      ),
+    );
+    const staleRowsSummary: string[] = [];
+    let affectedDrivesChanged = false;
+    if (batch.status === 'STAGED_PREVIEW' && populatedMemberIds.length > 0) {
+      const [liveProfs, liveMems, liveActiveRosters] = await Promise.all([
+        tx
+          .select({
+            seasonMembershipId: studentProfiles.seasonMembershipId,
+            registerRevision: studentProfiles.registerRevision,
+          })
+          .from(studentProfiles)
+          .where(inArray(studentProfiles.seasonMembershipId, populatedMemberIds)),
+        tx
+          .select({
+            id: seasonMemberships.id,
+            programmeBranch: seasonMemberships.programmeBranch,
+          })
+          .from(seasonMemberships)
+          .where(inArray(seasonMemberships.id, populatedMemberIds)),
+        changedMemberIdsForPreview.length > 0
+          ? tx
+              .select({
+                driveRoleId: rosterEntries.driveRoleId,
+                seasonMembershipId: rosterEntries.seasonMembershipId,
+              })
+              .from(rosterEntries)
+              .innerJoin(driveRoles, eq(driveRoles.id, rosterEntries.driveRoleId))
+              .innerJoin(drives, eq(drives.id, driveRoles.driveId))
+              .where(
+                and(
+                  inArray(rosterEntries.seasonMembershipId, changedMemberIdsForPreview),
+                  ne(drives.status, 'CANCELLED'),
+                  ne(driveRoles.status, 'CANCELLED'),
+                  inArray(rosterEntries.status, [
+                    'ELIGIBLE_APPROVED',
+                    'NEEDS_REVIEW',
+                    'ELIGIBLE_FLAGGED_FOR_REVIEW',
+                  ]),
+                ),
+              )
+          : Promise.resolve([]),
+      ]);
+      const profByMem = new Map(liveProfs.map((lp) => [lp.seasonMembershipId, lp]));
+      const memBranchById = new Map(liveMems.map((lm) => [lm.id, lm.programmeBranch]));
+      for (const r of entryRows) {
+        if ((!r.entry.hasPopulatedInputs && !r.entry.hasChanges) || !r.entry.seasonMembershipId) continue;
+        const lp = profByMem.get(r.entry.seasonMembershipId);
+        const liveRev = lp?.registerRevision ?? 0;
+        const liveHasProfile = Boolean(lp);
+        const liveBranch = memBranchById.get(r.entry.seasonMembershipId);
+        if (r.entry.expectedStudentRegisterRev !== null && liveRev !== r.entry.expectedStudentRegisterRev) {
+          staleRowsSummary.push(`${r.entry.normalizedRollNumber} (rev ${r.entry.expectedStudentRegisterRev} → ${liveRev})`);
+        } else if (r.entry.expectedHasProfile !== liveHasProfile) {
+          staleRowsSummary.push(`${r.entry.normalizedRollNumber} (profile record added after preview)`);
+        } else if (r.entry.expectedProgrammeBranch && liveBranch && liveBranch !== r.entry.expectedProgrammeBranch) {
+          staleRowsSummary.push(`${r.entry.normalizedRollNumber} (branch changed after preview)`);
+        }
+      }
+      if (batch.affectedRolesHash) {
+        const livePairs = Array.from(
+          new Set(liveActiveRosters.map((rr) => `${rr.driveRoleId}:${rr.seasonMembershipId}`)),
+        ).sort();
+        const liveRolesHash = sha256Hex(livePairs.join('|'));
+        if (liveRolesHash !== batch.affectedRolesHash) affectedDrivesChanged = true;
+      }
+    }
+
     const isStaleRelativeToLiveRegister =
       batch.status === 'STAGED_PREVIEW' &&
-      batch.expectedBaseRevision !== currentSeasonMaxRevision;
+      (batch.expectedBaseRevision !== currentSeasonMaxRevision ||
+        staleRowsSummary.length > 0 ||
+        affectedDrivesChanged);
     const confirmBlockers: string[] = [];
     if (batch.status !== 'STAGED_PREVIEW') {
       confirmBlockers.push(`Batch status is ${batch.status}.`);
@@ -1854,9 +2013,18 @@ export class RegisterSyncService {
     if (selfConflictBlocked) {
       confirmBlockers.push('Self-impact detected — another administrator must review and apply.');
     }
-    if (isStaleRelativeToLiveRegister) {
+    if (staleRowsSummary.length > 0) {
       confirmBlockers.push(
-        `Student academic records changed after this preview (preview rev ${batch.expectedBaseRevision}, current rev ${currentSeasonMaxRevision}). Re-upload to generate a fresh preview.`,
+        `Supplied student record(s) changed after this preview: ${staleRowsSummary.slice(0, 5).join(', ')}${staleRowsSummary.length > 5 ? ` (+${staleRowsSummary.length - 5} more)` : ''}. Re-upload to generate a fresh preview.`,
+      );
+    } else if (batch.status === 'STAGED_PREVIEW' && batch.expectedBaseRevision !== currentSeasonMaxRevision) {
+      confirmBlockers.push(
+        `Student academic records changed after this preview (preview max rev ${batch.expectedBaseRevision}, current max rev ${currentSeasonMaxRevision}). Re-upload to generate a fresh preview.`,
+      );
+    }
+    if (affectedDrivesChanged) {
+      confirmBlockers.push(
+        'Affected active recruitment drive rosters changed after this preview was created. Re-upload to review the updated drive impact.',
       );
     }
 
@@ -1868,7 +2036,10 @@ export class RegisterSyncService {
     return {
       batch: this.mapBatchSummary(batch, season?.code ?? '', userById, tokenOut),
       currentSeasonMaxRevision,
+      currentSeasonAcademicChangeSeq,
       isStaleRelativeToLiveRegister,
+      affectedDrivesChanged,
+      staleRowsSummary,
       canConfirm: confirmBlockers.length === 0,
       confirmBlockers,
       selfConflictBlocked,
@@ -1931,6 +2102,7 @@ export class RegisterSyncService {
           seasonCode: preview.batch.seasonCode,
           sourceRevision: preview.batch.sourceRevision,
           entries: preview.entries,
+          totalExpectedRows: preview.totalMatchingEntries,
         });
         return {
           buffer,
@@ -2021,10 +2193,16 @@ export class RegisterSyncService {
           );
         }
 
-        // Safe idempotent replay when already CONFIRMED
+        // A09: Safe idempotent replay — load applied batch directly by ID (never depend on latest 25 list!)
         if (batch.status === 'CONFIRMED') {
           const ws = await this.getWorkspaceInTx(tx, season.id);
-          const hit = ws.batches.find((b) => b.id === batch.id)!;
+          const replayUsers = new Set<string>([batch.stagedByUserId]);
+          if (batch.confirmedByUserId) replayUsers.add(batch.confirmedByUserId);
+          const ruRows = await tx
+            .select({ id: users.id, fullName: users.fullName, canonicalCode: users.canonicalCode })
+            .from(users)
+            .where(inArray(users.id, Array.from(replayUsers)));
+          const hit = this.mapBatchSummary(batch, season.code, new Map(ruRows.map((u) => [u.id, u])), null);
           return { workspace: ws, batch: hit, idempotentReplay: true };
         }
         if (batch.status !== 'STAGED_PREVIEW') {
@@ -2032,6 +2210,15 @@ export class RegisterSyncService {
             HttpStatus.CONFLICT,
             'BATCH_NOT_CONFIRMABLE',
             `Cannot confirm batch in status ${batch.status}.`,
+          );
+        }
+
+        // A02: Known stale or regressed external sources require explicit separate acknowledgement + reason.
+        if ((batch.staleWarning || batch.externalSourceRegressed) && !input.allowStaleOverride) {
+          throw new AccessError(
+            HttpStatus.CONFLICT,
+            'STALE_SOURCE_ACK_REQUIRED',
+            'This academic extract carries a stale or regressed source warning. Provide an explicit stale-source override acknowledgement and reason (at least 10 characters) to proceed.',
           );
         }
 
@@ -2077,15 +2264,26 @@ export class RegisterSyncService {
           );
         }
 
+        // A05: Lock ALL matched rows with populated inputs (changed OR previously matching!) in sorted UUID order.
+        const populatedEntries = entries
+          .filter((e) => (e.hasPopulatedInputs || e.hasChanges) && e.seasonMembershipId !== null)
+          .sort((a, b) => a.seasonMembershipId!.localeCompare(b.seasonMembershipId!));
+        const populatedMemberIds = Array.from(
+          new Set(populatedEntries.map((e) => e.seasonMembershipId!)),
+        ).sort();
         const changedMemberIds = changedEntries.map((e) => e.seasonMembershipId!);
+
+        // A10: Strict consistent lock order: placement_seasons (held FOR UPDATE) -> season_memberships (sorted FOR UPDATE) -> student_profiles (sorted FOR UPDATE).
         const memberRows = await tx
           .select()
           .from(seasonMemberships)
-          .where(inArray(seasonMemberships.id, changedMemberIds));
+          .where(inArray(seasonMemberships.id, populatedMemberIds))
+          .orderBy(seasonMemberships.id)
+          .for('update');
         const memberById = new Map(memberRows.map((m) => [m.id, m]));
 
-        // Live anti-self-impact check
-        if (memberRows.some((m) => m.userId === auth.userId)) {
+        // Live anti-self-impact check on changed rows
+        if (changedMemberIds.some((mid) => memberById.get(mid)?.userId === auth.userId)) {
           throw new DenialWithAuditError(
             new AccessError(
               HttpStatus.FORBIDDEN,
@@ -2106,16 +2304,45 @@ export class RegisterSyncService {
           );
         }
 
-        // Lock target student_profiles rows deterministically (sorted UUIDs)
+        // Lock ALL populated student_profiles rows deterministically (sorted UUIDs)
         const lockedProfiles = await tx
           .select()
           .from(studentProfiles)
-          .where(inArray(studentProfiles.seasonMembershipId, changedMemberIds))
+          .where(inArray(studentProfiles.seasonMembershipId, populatedMemberIds))
           .orderBy(studentProfiles.seasonMembershipId)
           .for('update');
         const profileByMemberId = new Map(lockedProfiles.map((p) => [p.seasonMembershipId, p]));
 
-        // Live re-check of open individual correction conflicts + per-row revision check
+        // A05: Verify per-row revision, profile existence & branch on ALL populated rows (including MATCHED_UNCHANGED!)
+        for (const e of populatedEntries) {
+          const liveProf = profileByMemberId.get(e.seasonMembershipId!);
+          const liveRev = liveProf?.registerRevision ?? 0;
+          const liveHasProfile = Boolean(liveProf);
+          const liveBranch = memberById.get(e.seasonMembershipId!)?.programmeBranch;
+          if (e.expectedStudentRegisterRev !== null && liveRev !== e.expectedStudentRegisterRev) {
+            throw new AccessError(
+              HttpStatus.CONFLICT,
+              'STALE_PREVIEW',
+              `Student ${e.normalizedRollNumber}'s record changed since preview (rev ${e.expectedStudentRegisterRev} -> ${liveRev}). Re-upload to refresh.`,
+            );
+          }
+          if (e.expectedHasProfile !== liveHasProfile) {
+            throw new AccessError(
+              HttpStatus.CONFLICT,
+              'STALE_PREVIEW',
+              `Student ${e.normalizedRollNumber}'s academic profile was created after preview. Re-upload to refresh.`,
+            );
+          }
+          if (e.expectedProgrammeBranch && liveBranch && liveBranch !== e.expectedProgrammeBranch) {
+            throw new AccessError(
+              HttpStatus.CONFLICT,
+              'STALE_PREVIEW',
+              `Student ${e.normalizedRollNumber}'s branch changed after preview. Re-upload to refresh.`,
+            );
+          }
+        }
+
+        // Live re-check of open individual correction conflicts
         const liveOpenCorrs = await tx
           .select({
             id: academicCorrectionRequests.id,
@@ -2139,14 +2366,6 @@ export class RegisterSyncService {
         );
 
         for (const e of changedEntries) {
-          const liveRev = profileByMemberId.get(e.seasonMembershipId!)?.registerRevision ?? 0;
-          if (e.expectedStudentRegisterRev !== null && liveRev !== e.expectedStudentRegisterRev) {
-            throw new AccessError(
-              HttpStatus.CONFLICT,
-              'STALE_PREVIEW',
-              `Student ${e.normalizedRollNumber}'s record changed since preview (rev ${e.expectedStudentRegisterRev} -> ${liveRev}). Re-upload to refresh.`,
-            );
-          }
           const diffs = (e.fieldDiffsJson as unknown as RegisterFieldDiff[]) ?? [];
           for (const d of diffs) {
             const sem = d.fieldName === 'semester_cgpa' ? (d.semesterNumber ?? 0) : 0;
@@ -2158,6 +2377,65 @@ export class RegisterSyncService {
               );
             }
           }
+        }
+
+        // A06: Lock target roster_entries rows directly (sorted UUIDs) before reading joined active drive/role status!
+        await tx
+          .select({ id: rosterEntries.id })
+          .from(rosterEntries)
+          .where(inArray(rosterEntries.seasonMembershipId, changedMemberIds))
+          .orderBy(rosterEntries.id)
+          .for('update');
+        const allAffectedRosters = await tx
+          .select({
+            id: rosterEntries.id,
+            driveId: driveRoles.driveId,
+            driveRoleId: rosterEntries.driveRoleId,
+            seasonMembershipId: rosterEntries.seasonMembershipId,
+            status: rosterEntries.status,
+            staleReasonTypes: rosterEntries.staleReasonTypes,
+            version: rosterEntries.version,
+          })
+          .from(rosterEntries)
+          .innerJoin(driveRoles, eq(driveRoles.id, rosterEntries.driveRoleId))
+          .innerJoin(drives, eq(drives.id, driveRoles.driveId))
+          .where(
+            and(
+              inArray(rosterEntries.seasonMembershipId, changedMemberIds),
+              ne(drives.status, 'CANCELLED'),
+              ne(driveRoles.status, 'CANCELLED'),
+              inArray(rosterEntries.status, [
+                'ELIGIBLE_APPROVED',
+                'NEEDS_REVIEW',
+                'ELIGIBLE_FLAGGED_FOR_REVIEW',
+              ]),
+            ),
+          );
+
+        const livePairsHash = sha256Hex(
+          Array.from(new Set(allAffectedRosters.map((rr) => `${rr.driveRoleId}:${rr.seasonMembershipId}`)))
+            .sort()
+            .join('|'),
+        );
+        if (batch.affectedRolesHash && livePairsHash !== batch.affectedRolesHash) {
+          throw new AccessError(
+            HttpStatus.CONFLICT,
+            'AFFECTED_DRIVES_CHANGED',
+            'Active recruitment drive rosters affected by this update changed after the preview was created. Re-upload to review the updated affected drives before applying.',
+          );
+        }
+
+        const affectedRostersByMember = new Map<string, typeof allAffectedRosters>();
+        const appliedDriveIdsSet = new Set<string>();
+        const appliedRoleIdsSet = new Set<string>();
+        const appliedAffectedMembersSet = new Set<string>();
+        for (const rr of allAffectedRosters) {
+          const list = affectedRostersByMember.get(rr.seasonMembershipId) ?? [];
+          list.push(rr);
+          affectedRostersByMember.set(rr.seasonMembershipId, list);
+          appliedDriveIdsSet.add(rr.driveId);
+          appliedRoleIdsSet.add(rr.driveRoleId);
+          appliedAffectedMembersSet.add(rr.seasonMembershipId);
         }
 
         const now = await this.getDbClock(tx);
@@ -2245,35 +2523,18 @@ export class RegisterSyncService {
           }
 
           // Flag affected active roster_entries for review — NEVER auto-reject, withdraw, or send emails!
-          const affectedRosters = await tx
-            .select({
-              id: rosterEntries.id,
-              driveRoleId: rosterEntries.driveRoleId,
-              status: rosterEntries.status,
-              version: rosterEntries.version,
-            })
-            .from(rosterEntries)
-            .innerJoin(driveRoles, eq(driveRoles.id, rosterEntries.driveRoleId))
-            .innerJoin(drives, eq(drives.id, driveRoles.driveId))
-            .where(
-              and(
-                eq(rosterEntries.seasonMembershipId, memberId),
-                ne(drives.status, 'CANCELLED'),
-                ne(driveRoles.status, 'CANCELLED'),
-                inArray(rosterEntries.status, [
-                  'ELIGIBLE_APPROVED',
-                  'NEEDS_REVIEW',
-                  'ELIGIBLE_FLAGGED_FOR_REVIEW',
-                ]),
-              ),
-            );
+          const affectedRosters = affectedRostersByMember.get(memberId) ?? [];
 
           for (const rr of affectedRosters) {
             flaggedRosterEntriesCount += 1;
+            const nextReasonTypes = Array.from(
+              new Set([...(rr.staleReasonTypes ?? []), 'ACADEMIC_SYNC']),
+            );
             await tx
               .update(rosterEntries)
               .set({
                 staleSyncPending: true,
+                staleReasonTypes: nextReasonTypes,
                 flagReason: `Academic record updated by ${batch.batchCode} (${batch.sourceRevision}) — review required`,
                 version: rr.version + 1,
                 updatedAt: now,
@@ -2295,6 +2556,15 @@ export class RegisterSyncService {
           }
         }
 
+        // Advance monotonic season academic_change_seq (A05)
+        await tx
+          .update(placementSeasons)
+          .set({
+            academicChangeSeq: season.academicChangeSeq + 1,
+            updatedAt: now,
+          })
+          .where(eq(placementSeasons.id, season.id));
+
         // Cancel any other open STAGED_PREVIEW batches in this season so stale previews cannot race
         await tx
           .update(registerSyncBatches)
@@ -2312,14 +2582,33 @@ export class RegisterSyncService {
             ),
           );
 
-        await tx
+        const committedCounts: RegisterSyncSummaryCounts = {
+          ...parseCounts(batch.summaryCounts),
+          changedStudents: changedEntries.length,
+          affectedStudentsWithActiveDrives: appliedAffectedMembersSet.size,
+          affectedDrivesCount: appliedDriveIdsSet.size,
+          affectedRolesCount: appliedRoleIdsSet.size,
+        };
+        const staleOverrideApplied = Boolean(
+          (batch.staleWarning || batch.externalSourceRegressed) && input.allowStaleOverride,
+        );
+
+        const [updatedBatchRow] = await tx
           .update(registerSyncBatches)
           .set({
             status: 'CONFIRMED',
             confirmedByUserId: auth.userId,
             confirmedAt: now,
+            appliedAffectedDriveIds: Array.from(appliedDriveIdsSet),
+            appliedAffectedDriveRoleIds: Array.from(appliedRoleIdsSet),
+            appliedSummaryCounts: committedCounts as unknown as Record<string, unknown>,
+            staleOverrideApplied,
+            staleOverrideReason: staleOverrideApplied ? (input.staleOverrideReason?.trim() ?? null) : null,
+            staleOverrideByUserId: staleOverrideApplied ? auth.userId : null,
+            staleOverrideAt: staleOverrideApplied ? now : null,
           })
-          .where(eq(registerSyncBatches.id, batch.id));
+          .where(eq(registerSyncBatches.id, batch.id))
+          .returning();
 
         await tx.insert(auditEvents).values({
           seasonId: season.id,
@@ -2328,12 +2617,18 @@ export class RegisterSyncService {
           entityType: 'register_sync_batch',
           entityId: batch.id,
           action: 'ACADEMIC_REGISTER_SYNC_CONFIRMED',
-          reason: `Applied bulk verified academic register sync ${batch.batchCode} (${changedEntries.length} students updated, ${flaggedRosterEntriesCount} active roster entries flagged for review; zero auto-rejections or emails).`,
+          reason: staleOverrideApplied
+            ? `Applied bulk verified academic register sync ${batch.batchCode} with stale-source override: ${input.staleOverrideReason}`
+            : `Applied bulk verified academic register sync ${batch.batchCode} (${changedEntries.length} students updated, ${flaggedRosterEntriesCount} active roster entries flagged for review; zero auto-rejections or emails).`,
           metadataRedacted: {
             batch_code: batch.batchCode,
             source_revision: batch.sourceRevision,
             updated_students: changedEntries.length,
+            affected_drives: appliedDriveIdsSet.size,
+            affected_roles: appliedRoleIdsSet.size,
             flagged_roster_entries: flaggedRosterEntriesCount,
+            stale_override_applied: staleOverrideApplied,
+            external_source_regressed: batch.externalSourceRegressed,
             auto_rejections: 0,
             auto_withdrawals: 0,
             auto_emails: 0,
@@ -2342,8 +2637,19 @@ export class RegisterSyncService {
           occurredAt: now,
         });
 
+        // A09: Return applied batch mapped directly from RETURNING row (independent of latest-25 list!)
         const ws = await this.getWorkspaceInTx(tx, season.id);
-        const confirmed = ws.batches.find((b) => b.id === batch.id)!;
+        const actorIds = new Set<string>([updatedBatchRow!.stagedByUserId, auth.userId]);
+        const actorRows = await tx
+          .select({ id: users.id, fullName: users.fullName, canonicalCode: users.canonicalCode })
+          .from(users)
+          .where(inArray(users.id, Array.from(actorIds)));
+        const confirmed = this.mapBatchSummary(
+          updatedBatchRow!,
+          season.code,
+          new Map(actorRows.map((u) => [u.id, u])),
+          null,
+        );
         return { workspace: ws, batch: confirmed, idempotentReplay: false };
       }),
     );

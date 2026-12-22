@@ -3,6 +3,7 @@ import {
   HANDOFF_RUN_STATUS_LABELS,
   HANDOFF_VERDICT_LABELS,
   ROSTER_ENTRY_STATUS_LABELS,
+  STALE_REASON_LABELS,
   VALIDATION_OUTCOME_LABELS,
   convertIstInputToUtcIso,
   formatEligibilityReasonCode,
@@ -305,7 +306,7 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
   const [dragActive, setDragActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [sourceRevision, setSourceRevision] = useState('');
-  const [importMode, setImportMode] = useState<EligibilityImportMode>('FULL_REPLACEMENT');
+  const [importMode, setImportMode] = useState<'AUTO' | EligibilityImportMode>('AUTO');
   const [preparedAtIst, setPreparedAtIst] = useState('');
   const [showAdvancedMeta, setShowAdvancedMeta] = useState(false);
   const [producer, setProducer] = useState<HandoffProducer>('MANUAL_EXCEL');
@@ -348,6 +349,8 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
   const [compareLoading, setCompareLoading] = useState(false);
 
   const reqSeqRef = useRef(0);
+  const previewReqSeqRef = useRef(0);
+  const compareReqSeqRef = useRef(0);
 
   const effectiveRoleId =
     selectedRoleId && drive.roles.some((r) => r.id === selectedRoleId)
@@ -406,23 +409,34 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
       pageSize = previewPageSize,
     ) => {
       if (!effectiveRoleId) return;
+      const startEpoch = getClientAuthEpoch();
+      const seq = ++previewReqSeqRef.current;
+      const scopedRoleId = effectiveRoleId;
       setPreviewLoading(true);
       try {
-        const next = await portalApi.getEligibilityRunPreview(drive.id, effectiveRoleId, runId, {
+        const next = await portalApi.getEligibilityRunPreview(drive.id, scopedRoleId, runId, {
           filter,
           search: search.trim() || undefined,
           page,
           pageSize,
         });
+        if (
+          seq !== previewReqSeqRef.current ||
+          getClientAuthEpoch() !== startEpoch ||
+          scopedRoleId !== effectiveRoleId
+        ) {
+          return;
+        }
         setActivePreview(next);
       } catch (err) {
+        if (seq !== previewReqSeqRef.current || err instanceof StaleAuthResponseError) return;
         setNotice({
           tone: 'danger',
           title: 'Could not load staged preview',
           body: err instanceof ApiClientError ? err.message : 'Try refreshing the page.',
         });
       } finally {
-        setPreviewLoading(false);
+        if (seq === previewReqSeqRef.current) setPreviewLoading(false);
       }
     },
     [drive.id, effectiveRoleId, previewPageSize],
@@ -431,15 +445,26 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
   const loadComparison = useCallback(
     async (targetRevNo: number, search: string, page: number, pageSize: number) => {
       if (!effectiveRoleId) return;
+      const startEpoch = getClientAuthEpoch();
+      const seq = ++compareReqSeqRef.current;
+      const scopedRoleId = effectiveRoleId;
       setCompareLoading(true);
       try {
-        const cmp = await portalApi.compareRosterRevisions(drive.id, effectiveRoleId, targetRevNo, {
+        const cmp = await portalApi.compareRosterRevisions(drive.id, scopedRoleId, targetRevNo, {
           search: search.trim() || undefined,
           page,
           pageSize,
         });
+        if (
+          seq !== compareReqSeqRef.current ||
+          getClientAuthEpoch() !== startEpoch ||
+          scopedRoleId !== effectiveRoleId
+        ) {
+          return;
+        }
         setCompareData(cmp);
       } catch (err) {
+        if (seq !== compareReqSeqRef.current || err instanceof StaleAuthResponseError) return;
         setNotice({
           tone: 'danger',
           title: 'Comparison unavailable',
@@ -447,7 +472,7 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
         });
         setCompareOpen(false);
       } finally {
-        setCompareLoading(false);
+        if (seq === compareReqSeqRef.current) setCompareLoading(false);
       }
     },
     [drive.id, effectiveRoleId],
@@ -467,7 +492,7 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
     setSelectedFile(null);
     const revNum = (workspace?.activeRosterRevisionNo ?? 0) + 1;
     setSourceRevision(`${drive.seasonCode}-AllDB-r${revNum}`);
-    setImportMode('FULL_REPLACEMENT');
+    setImportMode('AUTO');
     setPreparedAtIst('');
     setProducer('MANUAL_EXCEL');
     setPolicyRevision('');
@@ -525,7 +550,8 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
         {
           originalFilename: selectedFile.name,
           sourceRevision: sourceRevision.trim(),
-          importMode,
+          importMode: importMode === 'AUTO' ? undefined : importMode,
+          overrideWorkbookImportMode: false,
           producer,
           policyRevision: policyRevision.trim() || null,
           academicRegisterRev: academicRegisterRev.trim()
@@ -540,6 +566,7 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
         const tok = preview.run.previewToken;
         setPreviewTokens((prev) => ({ ...prev, [preview.run.id]: tok }));
       }
+      previewReqSeqRef.current += 1;
       setActivePreview(preview);
       setPreviewFilter(preview.run.diff.blockingErrorCount > 0 ? 'errors' : 'all');
       setPreviewSearch('');
@@ -846,6 +873,11 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
               <p className="mt-1 text-xl font-bold text-status-success-fg tabular-nums">
                 {workspace.counts.eligibleApproved}
               </p>
+              {workspace.counts.staleSyncReviewCount > 0 ? (
+                <p className="mt-0.5 text-[11px] font-semibold text-status-warning-fg tabular-nums">
+                  {workspace.counts.staleSyncReviewCount} needing revalidation
+                </p>
+              ) : null}
             </button>
             <button
               type="button"
@@ -960,7 +992,7 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
                       <Button
                         variant="primary"
                         size="sm"
-                        disabled={!activePreview.canApprove || !activeTokenPresent}
+                        disabled={!activePreview.canApprove || !activeTokenPresent || previewLoading}
                         onClick={() => {
                           setConfirmChecked(false);
                           setStaleOverrideChecked(false);
@@ -1221,6 +1253,7 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
                 >
                   <option value="ALL">All statuses</option>
                   <option value="ELIGIBLE_APPROVED">Eligible (Approved)</option>
+                  <option value="STALE_SYNC_PENDING">Needs Revalidation (Flagged)</option>
                   <option value="ELIGIBLE_FLAGGED_FOR_REVIEW">Omitted — Needs Review</option>
                   <option value="NEEDS_REVIEW">Needs Review</option>
                   {workspace.canManage ? (
@@ -1292,6 +1325,17 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
                               <Badge tone={rosterStatusTone(row.status)}>
                                 {ROSTER_ENTRY_STATUS_LABELS[row.status]}
                               </Badge>
+                              {row.staleSyncPending && row.status === 'ELIGIBLE_APPROVED' ? (
+                                <Badge tone="warning">Needs Revalidation</Badge>
+                              ) : null}
+                              {row.staleReasonTypes?.map((rt) => (
+                                <span
+                                  key={rt}
+                                  className="rounded border border-status-warning-border bg-status-warning-bg/35 px-1.5 py-0.5 text-[10.5px] font-medium text-status-warning-fg"
+                                >
+                                  {STALE_REASON_LABELS[rt] ?? rt}
+                                </span>
+                              ))}
                               {row.hasExistingApplication ? (
                                 <Badge tone="teal">Has Application</Badge>
                               ) : null}
@@ -1341,9 +1385,14 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
                           <span className="font-mono font-semibold text-civic-ink">
                             {row.rollNumber}
                           </span>
-                          <Badge tone={rosterStatusTone(row.status)}>
-                            {ROSTER_ENTRY_STATUS_LABELS[row.status]}
-                          </Badge>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <Badge tone={rosterStatusTone(row.status)}>
+                              {ROSTER_ENTRY_STATUS_LABELS[row.status]}
+                            </Badge>
+                            {row.staleSyncPending && row.status === 'ELIGIBLE_APPROVED' ? (
+                              <Badge tone="warning">Needs Revalidation</Badge>
+                            ) : null}
+                          </div>
                         </div>
                         <p className="text-civic-ink">
                           {row.fullName} · {row.branch}
@@ -1606,9 +1655,12 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
               <select
                 id="elig-mode"
                 value={importMode}
-                onChange={(e) => setImportMode(e.target.value as EligibilityImportMode)}
+                onChange={(e) => setImportMode(e.target.value as 'AUTO' | EligibilityImportMode)}
                 className="h-9 w-full rounded-md border border-civic-border bg-white px-2.5 text-sm text-civic-ink"
               >
+                <option value="AUTO">
+                  Use workbook metadata (default: Full Replacement if unspecified)
+                </option>
                 <option value="FULL_REPLACEMENT">
                   Full Replacement — flag omitted students for review (never auto-reject)
                 </option>
@@ -1840,36 +1892,54 @@ export function EligibilityPanel({ drive, csrfToken, onDriveChanged }: Props) {
                       : 'None'}
                   </p>
                 </div>
-                <div className="rounded border border-status-warning-border bg-status-warning-bg/35 p-2.5">
-                  <p className="font-bold text-status-warning-fg">
-                    Omitted · Review ({compareData.omittedFlaggedRolls.length})
-                  </p>
-                  <p className="mt-1 max-h-20 overflow-y-auto break-words font-mono text-[11px] text-civic-ink">
-                    {compareData.omittedFlaggedRolls.length > 0
-                      ? compareData.omittedFlaggedRolls.join(', ')
-                      : 'None'}
-                  </p>
-                </div>
-                <div className="rounded border border-status-danger-border/70 bg-status-danger-bg/25 p-2.5">
-                  <p className="font-bold text-status-danger-fg">
-                    Explicitly Excluded ({compareData.explicitlyExcludedRolls.length})
-                  </p>
-                  <p className="mt-1 max-h-20 overflow-y-auto break-words font-mono text-[11px] text-civic-ink">
-                    {compareData.explicitlyExcludedRolls.length > 0
-                      ? compareData.explicitlyExcludedRolls.join(', ')
-                      : 'None'}
-                  </p>
-                </div>
-                <div className="rounded border border-civic-border bg-sky-50/60 p-2.5">
-                  <p className="font-bold text-status-info-fg">
-                    Held for Review ({compareData.heldForReviewRolls.length})
-                  </p>
-                  <p className="mt-1 max-h-20 overflow-y-auto break-words font-mono text-[11px] text-civic-ink">
-                    {compareData.heldForReviewRolls.length > 0
-                      ? compareData.heldForReviewRolls.join(', ')
-                      : 'None'}
-                  </p>
-                </div>
+                {compareData.internalClassificationsRedacted ? (
+                  <div className="rounded border border-civic-border-soft bg-civic-surface-subtle p-2.5 sm:col-span-3">
+                    <p className="font-bold text-civic-ink">
+                      Left Approved Set ({compareData.removedFromSetRolls.length})
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-civic-muted">
+                      Internal exclusion/review classifications are restricted to assigned coordinators and administrators.
+                    </p>
+                    <p className="mt-1 max-h-20 overflow-y-auto break-words font-mono text-[11px] text-civic-ink">
+                      {compareData.removedFromSetRolls.length > 0
+                        ? compareData.removedFromSetRolls.join(', ')
+                        : 'None'}
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="rounded border border-status-warning-border bg-status-warning-bg/35 p-2.5">
+                      <p className="font-bold text-status-warning-fg">
+                        Omitted · Review ({compareData.omittedFlaggedRolls.length})
+                      </p>
+                      <p className="mt-1 max-h-20 overflow-y-auto break-words font-mono text-[11px] text-civic-ink">
+                        {compareData.omittedFlaggedRolls.length > 0
+                          ? compareData.omittedFlaggedRolls.join(', ')
+                          : 'None'}
+                      </p>
+                    </div>
+                    <div className="rounded border border-status-danger-border/70 bg-status-danger-bg/25 p-2.5">
+                      <p className="font-bold text-status-danger-fg">
+                        Explicitly Excluded ({compareData.explicitlyExcludedRolls.length})
+                      </p>
+                      <p className="mt-1 max-h-20 overflow-y-auto break-words font-mono text-[11px] text-civic-ink">
+                        {compareData.explicitlyExcludedRolls.length > 0
+                          ? compareData.explicitlyExcludedRolls.join(', ')
+                          : 'None'}
+                      </p>
+                    </div>
+                    <div className="rounded border border-civic-border bg-sky-50/60 p-2.5">
+                      <p className="font-bold text-status-info-fg">
+                        Held for Review ({compareData.heldForReviewRolls.length})
+                      </p>
+                      <p className="mt-1 max-h-20 overflow-y-auto break-words font-mono text-[11px] text-civic-ink">
+                        {compareData.heldForReviewRolls.length > 0
+                          ? compareData.heldForReviewRolls.join(', ')
+                          : 'None'}
+                      </p>
+                    </div>
+                  </>
+                )}
                 <div className="rounded border border-civic-border-soft bg-civic-surface-subtle p-2.5">
                   <p className="font-bold text-civic-ink">Unchanged</p>
                   <p className="mt-1 text-base font-bold text-civic-ink">

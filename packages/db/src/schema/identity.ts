@@ -33,6 +33,7 @@ export const placementSeasons = appSchema.table(
     status: seasonStatusEnum('status').notNull().default('DRAFT'),
     startsAt: tzTimestamp('starts_at').notNull(),
     endsAt: tzTimestamp('ends_at').notNull(),
+    academicChangeSeq: integer('academic_change_seq').notNull().default(0),
     createdAt: tzTimestamp('created_at').notNull().default(sql`clock_timestamp()`),
     updatedAt: tzTimestamp('updated_at').notNull().default(sql`clock_timestamp()`),
   },
@@ -43,6 +44,7 @@ export const placementSeasons = appSchema.table(
       'chk_placement_seasons_code_nonempty',
       sql`char_length(btrim(${t.code})) > 0`,
     ),
+    check('chk_placement_seasons_acad_seq_nonneg', sql`${t.academicChangeSeq} >= 0`),
   ],
 );
 

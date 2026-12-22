@@ -46,6 +46,7 @@ const domainResult = spawnSync(
     'src/drives/drives-http.integration.test.ts',
     'src/eligibility/eligibility-http.integration.test.ts',
     'src/register-sync/register-sync-http.integration.test.ts',
+    'src/register-sync/audit-5-2-regressions-http.integration.test.ts',
   ],
   { cwd: pkgRoot, stdio: 'inherit', env },
 );

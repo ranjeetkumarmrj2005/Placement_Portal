@@ -5,6 +5,7 @@ import {
   foreignKey,
   index,
   integer,
+  jsonb,
   text,
   unique,
   uuid,
@@ -58,6 +59,11 @@ export const eligibilityHandoffRuns = appSchema.table(
     omittedFlaggedCount: integer('omitted_flagged_count').notNull().default(0),
     explicitNeedsReviewCount: integer('explicit_needs_review_count').notNull().default(0),
     explicitIneligibleCount: integer('explicit_ineligible_count').notNull().default(0),
+    baselineEligibleCount: integer('baseline_eligible_count').notNull().default(0),
+    retainedUnlistedCount: integer('retained_unlisted_count').notNull().default(0),
+    excludedFromApprovedCount: integer('excluded_from_approved_count').notNull().default(0),
+    projectedApprovedCount: integer('projected_approved_count').notNull().default(0),
+    importModeSource: text('import_mode_source').notNull().default('REQUEST'),
     staleReasons: text('stale_reasons').array().notNull().default(sql`'{}'::text[]`),
     errorSummary: text('error_summary'),
     blockingErrorCount: integer('blocking_error_count').notNull().default(0),
@@ -102,6 +108,10 @@ export const eligibilityHandoffRuns = appSchema.table(
       'chk_handoff_runs_import_mode',
       sql`${t.importMode} IN ('FULL_REPLACEMENT', 'INCREMENTAL')`,
     ),
+    check(
+      'chk_handoff_runs_import_mode_source',
+      sql`${t.importModeSource} IN ('REQUEST', 'WORKBOOK_META', 'DEFAULT', 'REQUEST_OVERRIDE')`,
+    ),
   ],
 );
 
@@ -132,6 +142,7 @@ export const eligibilityHandoffEntries = appSchema.table(
     uploadedBranch: text('uploaded_branch'),
     message: text('message').notNull().default(''),
     reasonCodes: text('reason_codes').array().notNull().default(sql`'{}'::text[]`),
+    sourceSnapshotJson: jsonb('source_snapshot_json').$type<Record<string, unknown> | null>(),
     createdAt: tzTimestamp('created_at').notNull().default(sql`clock_timestamp()`),
   },
   (t) => [
@@ -275,6 +286,7 @@ export const rosterEntries = appSchema.table(
     sourceRegisterRev: integer('source_register_rev'),
     flagReason: text('flag_reason'),
     staleSyncPending: boolean('stale_sync_pending').notNull().default(false),
+    staleReasonTypes: text('stale_reason_types').array().notNull().default(sql`'{}'::text[]`),
     version: integer('version').notNull().default(1),
     createdAt: tzTimestamp('created_at').notNull().default(sql`clock_timestamp()`),
     updatedAt: tzTimestamp('updated_at').notNull().default(sql`clock_timestamp()`),

@@ -53,6 +53,7 @@ const ApiEnvSchema = z.object({
   EXCEL_MAX_COMPRESSION_RATIO: z.coerce.number().int().min(2).max(200).default(DEFAULT_EXCEL_UPLOAD_LIMITS.maxCompressionRatio),
   EXCEL_MAX_UNCOMPRESSED_BYTES: z.coerce.number().int().min(1024 * 1024).max(250 * 1024 * 1024).default(DEFAULT_EXCEL_UPLOAD_LIMITS.maxUncompressedBytes),
   EXCEL_MAX_DATA_ROWS: z.coerce.number().int().min(1).max(50_000).default(DEFAULT_EXCEL_UPLOAD_LIMITS.maxDataRows),
+  EXCEL_MAX_COLUMNS: z.coerce.number().int().min(8).max(1024).default(DEFAULT_EXCEL_UPLOAD_LIMITS.maxColumns ?? 256),
 });
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -147,6 +148,7 @@ export function loadApiEnv(raw: NodeJS.ProcessEnv = process.env): ApiEnv {
       maxCompressionRatio: parsed.EXCEL_MAX_COMPRESSION_RATIO,
       maxUncompressedBytes: parsed.EXCEL_MAX_UNCOMPRESSED_BYTES,
       maxDataRows: parsed.EXCEL_MAX_DATA_ROWS,
+      maxColumns: parsed.EXCEL_MAX_COLUMNS,
     },
   };
 }

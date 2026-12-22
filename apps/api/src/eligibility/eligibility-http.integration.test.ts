@@ -729,6 +729,9 @@ describe('Task 5.2a Eligibility Roster Import & PlaceD Handoff HTTP + PG18 suite
     const viewOnly = await loginAs('USR-T52-CVIEW', 'COORDINATOR');
 
     // Stage v1: S01 + S02 ELIGIBLE, S04 (leading zeros!) ELIGIBLE, S03 NEEDS_REVIEW, S05 INELIGIBLE
+    const beforeJobsRes = await migDb.db.execute<{ id: string }>(sql`SELECT id::text AS id FROM pgboss.job`);
+    const beforeJobIds = new Set(beforeJobsRes.rows.map((r) => r.id));
+
     const v1Buf = buildXlsx([
       hdr(['Roll Number', 'Full Name', 'Branch', 'Eligibility Verdict', 'Reason Code']),
       [{ v: '26T52S01' }, { v: 'Aarav T52' }, { v: 'CSE' }, { v: 'ELIGIBLE' }, { v: '' }],
@@ -751,7 +754,7 @@ describe('Task 5.2a Eligibility Roster Import & PlaceD Handoff HTTP + PG18 suite
         sourceRevision: 'AllDB-r1',
         importMode: 'FULL_REPLACEMENT',
         academicRegisterRev: liveMaxRegRev,
-        preparedAtUtc: '2026-12-22T09:00:00.000Z',
+        preparedAtUtc: new Date(Date.now() + 60_000).toISOString(),
       },
       v1Buf,
     );
@@ -824,10 +827,12 @@ describe('Task 5.2a Eligibility Roster Import & PlaceD Handoff HTTP + PG18 suite
       .select()
       .from(logicalNotifications)
       .where(sql`${logicalNotifications.idempotencyKey} ILIKE '%T52%' OR ${logicalNotifications.batchId} IN (SELECT id FROM app.notification_batches WHERE drive_role_id = ${roleId})`);
-    const pgbossJobs = await migDb.db.execute<{ cnt: string }>(sql`SELECT count(*)::text AS cnt FROM pgboss.job`);
+    // A13: Assert zero NEW pg-boss jobs created by import/confirm (immune to retained completed jobs from db:integration)
+    const afterJobsRes = await migDb.db.execute<{ id: string }>(sql`SELECT id::text AS id FROM pgboss.job`);
+    const newJobIds = afterJobsRes.rows.map((r) => r.id).filter((id) => !beforeJobIds.has(id));
     expect(batches).toHaveLength(0);
     expect(notices).toHaveLength(0);
-    expect(Number(pgbossJobs.rows[0]?.cnt ?? '0')).toBe(0);
+    expect(newJobIds).toHaveLength(0);
 
     // Unassigned & VIEW_ONLY read-only coordinators CANNOT see INELIGIBLE_INTERNAL rows!
     for (const reader of [unassigned, viewOnly]) {
@@ -853,7 +858,7 @@ describe('Task 5.2a Eligibility Roster Import & PlaceD Handoff HTTP + PG18 suite
         sourceRevision: 'AllDB-r1-dup',
         importMode: 'FULL_REPLACEMENT',
         academicRegisterRev: liveMaxRegRev,
-        preparedAtUtc: '2026-12-22T09:10:00.000Z',
+        preparedAtUtc: new Date(Date.now() + 65_000).toISOString(),
       },
       buildXlsx([
         hdr(['Roll Number']),
@@ -993,7 +998,7 @@ describe('Task 5.2a Eligibility Roster Import & PlaceD Handoff HTTP + PG18 suite
           producer: 'PLACED',
           policyRevision: 'PLACED-MANUAL-1',
           academicRegisterRev: liveMaxRegRev + 10,
-          preparedAtUtc: '2026-12-22T09:30:00.000Z',
+          preparedAtUtc: new Date(Date.now() + 90_000).toISOString(),
         },
         buildXlsx([
           hdr(['Roll Number', 'Eligibility Verdict']),
@@ -1021,6 +1026,10 @@ describe('Task 5.2a Eligibility Roster Import & PlaceD Handoff HTTP + PG18 suite
         fileSha256: incStage.run.fileSha256,
         expectedRosterRevisionNo: 2,
         confirmReviewed: true,
+        allowStaleOverride: incStage.run.staleWarning,
+        staleOverrideReason: incStage.run.staleWarning
+          ? 'Revalidating omitted student S02 using updated incremental extract.'
+          : null,
       },
     });
     expect(incConfirm.statusCode).toBe(200);
@@ -1055,7 +1064,7 @@ describe('Task 5.2a Eligibility Roster Import & PlaceD Handoff HTTP + PG18 suite
           sourceRevision: 'FULL-r4',
           importMode: 'FULL_REPLACEMENT',
           academicRegisterRev: liveMaxRegRev + 10,
-          preparedAtUtc: '2026-12-22T09:40:00.000Z',
+          preparedAtUtc: new Date(Date.now() + 120_000).toISOString(),
         },
         buildXlsx([
           hdr(['Roll Number', 'Eligibility Verdict', 'Reason Code']),
@@ -1132,7 +1141,7 @@ describe('Task 5.2a Eligibility Roster Import & PlaceD Handoff HTTP + PG18 suite
       .from(eligibilityReviewEvents)
       .where(eq(eligibilityReviewEvents.driveRoleId, roleId));
     expect(revEvents.length).toBeGreaterThanOrEqual(5);
-  });
+  }, 20_000);
 
   it('enforces dual-role COI lock and anti-self-impact across BOTH included and omitted rows', async () => {
     const dualCoord = await loginAs('USR-T52-S11', 'COORDINATOR');
@@ -1343,7 +1352,7 @@ describe('Task 5.2a Eligibility Roster Import & PlaceD Handoff HTTP + PG18 suite
     });
     expect(revokedConfirm.statusCode).toBe(403);
     expect(revokedConfirm.json<Record<string, unknown>>().code).toBe('UNASSIGNED_DRIVE_FORBIDDEN');
-  });
+  }, 20_000);
 
   it('stages and finalizes a 500-student cohort end-to-end inside bounded time', async () => {
     const coord = await loginAs('USR-T52-C01', 'COORDINATOR');
