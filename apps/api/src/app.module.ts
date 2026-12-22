@@ -12,6 +12,7 @@ import { ApiExceptionFilter } from './auth/errors.js';
 import { loadApiEnv } from './env.js';
 import { HealthController } from './health.controller.js';
 import { RecordsModule } from './records/records.module.js';
+import { RegisterSyncModule } from './register-sync/register-sync.module.js';
 import { RegistrationsModule } from './registrations/registrations.module.js';
 import { ResumesModule } from './resumes/resumes.module.js';
 import { API_ENV_TOKEN, DB_CLIENT_TOKEN } from './tokens.js';
@@ -39,6 +40,7 @@ import { API_ENV_TOKEN, DB_CLIENT_TOKEN } from './tokens.js';
     ResumesModule,
     DrivesModule,
     EligibilityModule,
+    RegisterSyncModule,
   ],
   controllers: [HealthController],
   providers: [

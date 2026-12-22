@@ -1,6 +1,7 @@
 import {
   Briefcase,
   ClipboardList,
+  FileSpreadsheet,
 } from 'lucide-react';
 import type {
   CompensationDisclosureStatus,
@@ -20,11 +21,13 @@ export const COORDINATOR_NAV: NavItem[] = [
 
 export const ADMIN_NAV: NavItem[] = [
   { id: 'corrections', label: 'Record Corrections', shortLabel: 'Reviews', icon: ClipboardList },
+  { id: 'register-sync', label: 'Academic Register Sync', shortLabel: 'Sync', icon: FileSpreadsheet },
   { id: 'drives', label: 'Recruitment Drives', shortLabel: 'Drives', icon: Briefcase },
 ];
 
 export function handleAdminNav(id: string) {
   if (id === 'corrections') window.location.assign('/admin/corrections');
+  if (id === 'register-sync') window.location.assign('/admin/register-sync');
   if (id === 'drives') window.location.assign('/admin/drives');
 }
 

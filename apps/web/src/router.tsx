@@ -7,6 +7,7 @@ import {
 import { lazy, Suspense } from 'react';
 import { LoadingState } from './components/ui/states.js';
 import { AdminCorrectionsPage } from './pages/admin-corrections-page.js';
+import { AdminRegisterSyncPage } from './pages/admin-register-sync-page.js';
 import { DriveWorkspacePage } from './pages/drive-workspace-page.js';
 import { DrivesDirectoryPage } from './pages/drives-directory-page.js';
 import { LoginPage } from './pages/login-page.js';
@@ -54,6 +55,12 @@ const adminCorrectionsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/admin/corrections',
   component: AdminCorrectionsPage,
+});
+
+const adminRegisterSyncRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/admin/register-sync',
+  component: AdminRegisterSyncPage,
 });
 
 const coordinatorDrivesRoute = createRoute({
@@ -146,6 +153,7 @@ const routeTree = rootRoute.addChildren([
   studentRecordsRoute,
   studentResumesRoute,
   adminCorrectionsRoute,
+  adminRegisterSyncRoute,
   coordinatorDrivesRoute,
   coordinatorDriveDetailRoute,
   adminDrivesRoute,

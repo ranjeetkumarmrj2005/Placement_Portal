@@ -45,6 +45,7 @@ const domainResult = spawnSync(
     'src/resumes/resumes-http.integration.test.ts',
     'src/drives/drives-http.integration.test.ts',
     'src/eligibility/eligibility-http.integration.test.ts',
+    'src/register-sync/register-sync-http.integration.test.ts',
   ],
   { cwd: pkgRoot, stdio: 'inherit', env },
 );

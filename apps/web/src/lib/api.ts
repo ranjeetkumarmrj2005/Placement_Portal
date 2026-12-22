@@ -37,6 +37,14 @@ import {
   type StudentResumesView,
   type StudentSeasonSummary,
   type SubmitCorrectionRequest,
+  type CancelRegisterSyncRequest,
+  type ConfirmRegisterSyncRequest,
+  type RegisterSyncBatchSummaryView,
+  type RegisterSyncPreviewFilter,
+  type RegisterSyncPreviewView,
+  type RegisterSyncSortField,
+  type RegisterSyncWorkspaceView,
+  type StageRegisterSyncMeta,
   type UpdateDriveDocumentRequest,
   type UpdateDriveRequest,
   type UpdateDriveRoleRequest,
@@ -679,6 +687,104 @@ export const portalApi = {
     const q = qs.toString();
     return requestJson<RosterRevisionComparisonView>(
       `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/eligibility/revisions/${targetRevNo}/compare${q ? `?${q}` : ''}`,
+    );
+  },
+
+  /* ------------------------------------------------------------------------ */
+  /* Task 5.2b — Bulk Verified Academic Register Sync (Admin Only)            */
+  /* ------------------------------------------------------------------------ */
+
+  getRegisterSyncWorkspace(seasonId?: string): Promise<RegisterSyncWorkspaceView> {
+    const q = seasonId ? `?seasonId=${encodeURIComponent(seasonId)}` : '';
+    return requestJson<RegisterSyncWorkspaceView>(`/api/admin/register-sync${q}`);
+  },
+
+  getRegisterSyncTemplateUrl(seasonId: string): string {
+    return `/api/admin/register-sync/template?seasonId=${encodeURIComponent(seasonId)}`;
+  },
+
+  getRegisterSyncReportUrl(batchId: string): string {
+    return `/api/admin/register-sync/batches/${encodeURIComponent(batchId)}/report`;
+  },
+
+  async stageRegisterSyncBatch(
+    meta: StageRegisterSyncMeta,
+    file: File,
+    csrfToken: string,
+  ): Promise<RegisterSyncPreviewView> {
+    const startEpoch = getClientAuthEpoch();
+    const res = await fetch('/api/admin/register-sync/batches/stage', {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {
+        'Content-Type':
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'X-Register-Sync-Meta': encodeURIComponent(JSON.stringify(meta)),
+        [CSRF_HEADER_NAME]: csrfToken,
+      },
+      body: file,
+    });
+    if (getClientAuthEpoch() !== startEpoch) {
+      throw new StaleAuthResponseError();
+    }
+    const text = await res.text();
+    const parsed = text ? (JSON.parse(text) as unknown) : {};
+    if (!res.ok) {
+      throw new ApiClientError(res.status, parsed as Partial<ApiError>);
+    }
+    return parsed as RegisterSyncPreviewView;
+  },
+
+  getRegisterSyncPreview(
+    batchId: string,
+    params: {
+      filter?: RegisterSyncPreviewFilter;
+      search?: string;
+      sortBy?: RegisterSyncSortField;
+      sortDir?: 'asc' | 'desc';
+      page?: number;
+      pageSize?: number;
+    } = {},
+  ): Promise<RegisterSyncPreviewView> {
+    const qs = new URLSearchParams();
+    if (params.filter) qs.set('filter', params.filter);
+    if (params.search) qs.set('search', params.search);
+    if (params.sortBy) qs.set('sortBy', params.sortBy);
+    if (params.sortDir) qs.set('sortDir', params.sortDir);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+    const q = qs.toString();
+    return requestJson<RegisterSyncPreviewView>(
+      `/api/admin/register-sync/batches/${encodeURIComponent(batchId)}/preview${q ? `?${q}` : ''}`,
+    );
+  },
+
+  confirmRegisterSyncBatch(
+    batchId: string,
+    payload: ConfirmRegisterSyncRequest,
+    csrfToken: string,
+  ): Promise<{
+    workspace: RegisterSyncWorkspaceView;
+    batch: RegisterSyncBatchSummaryView;
+    idempotentReplay: boolean;
+  }> {
+    return requestJson(
+      `/api/admin/register-sync/batches/${encodeURIComponent(batchId)}/confirm`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  cancelRegisterSyncBatch(
+    batchId: string,
+    payload: CancelRegisterSyncRequest,
+    csrfToken: string,
+  ): Promise<RegisterSyncWorkspaceView> {
+    return requestJson(
+      `/api/admin/register-sync/batches/${encodeURIComponent(batchId)}/cancel`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
     );
   },
 };

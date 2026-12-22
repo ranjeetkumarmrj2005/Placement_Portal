@@ -5,7 +5,13 @@ import {
   ELIGIBILITY_IMPORT_HEADERS_V1,
   ELIGIBILITY_META_SHEET_NAME,
   ELIGIBILITY_PRIMARY_SHEET_NAME,
+  PLACED_DERIVED_FORBIDDEN_HEADERS,
+  REGISTER_SYNC_HEADERS_V1,
+  REGISTER_SYNC_META_SHEET_NAME,
+  REGISTER_SYNC_PRIMARY_SHEET_NAME,
+  UNAUTHORIZED_REGISTER_HEADERS,
   type ExcelUploadLimits,
+  type RegisterSyncColumnKey,
 } from '@placemd/contracts';
 import { fileURLToPath } from 'node:url';
 import { readSheet } from 'read-excel-file/node';
@@ -41,6 +47,16 @@ export interface ParsedEligibilityWorkbook {
     verdict?: number;
     reasonCode?: number;
   };
+  dataRows: ParsedWorksheetRow[];
+}
+
+export interface ParsedRegisterSyncWorkbook {
+  selectedSheetName: string;
+  availableSheets: string[];
+  meta: Record<string, string>;
+  headerRowNumber: number;
+  columnMap: Partial<Record<RegisterSyncColumnKey, number>> & { rollNumber: number };
+  unauthorizedHeaders: Array<{ header: string; reason: 'PLACED_DERIVED' | 'UNAUTHORIZED' }>;
   dataRows: ParsedWorksheetRow[];
 }
 
@@ -250,18 +266,35 @@ function matchHeaderKey(
   return null;
 }
 
+function matchRegisterHeaderKey(raw: string): RegisterSyncColumnKey | null {
+  const norm = normalizeHeader(raw);
+  for (const [key, aliases] of Object.entries(REGISTER_SYNC_HEADERS_V1)) {
+    if ((aliases as readonly string[]).some((a) => normalizeHeader(a) === norm)) {
+      return key as RegisterSyncColumnKey;
+    }
+  }
+  return null;
+}
+
 /**
- * Dual-layer OOXML parser:
- * 1. Streaming `yauzl@3.4.0` pre-flight (actual byte/ratio/macro/XXE/encryption guards).
- * 2. Strict raw XML cell inspector preserving exact string leading zeros, detecting
- *    `<f>` formulas even when cached values look valid, and refusing numeric coercion.
- * 3. Structural cross-check via `read-excel-file/node` (`9.3.29`).
+ * Shared hardened OOXML extraction pipeline reused by Eligibility Roster Import (5.2a)
+ * and Bulk Academic Register Sync (5.2b). Zero duplicate security logic.
  */
-export async function parseEligibilityWorkbookDirect(
+async function extractSafeWorkbookSheet(
   buffer: Buffer,
   limits: ExcelUploadLimits,
-  preferredSheetName?: string | null,
-): Promise<ParsedEligibilityWorkbook> {
+  opts: {
+    metaSheetName: string;
+    primarySheetName: string;
+    preferredSheetName?: string | null;
+    emptyLabel: string;
+  },
+): Promise<{
+  targetSheetName: string;
+  availableSheets: string[];
+  meta: Record<string, string>;
+  allRows: ParsedWorksheetRow[];
+}> {
   const entries = await extractSafeOoxmlEntries(buffer, limits);
   const sheets = parseWorkbookSheets(entries);
   if (sheets.length === 0) {
@@ -275,10 +308,9 @@ export async function parseEligibilityWorkbookDirect(
   const sharedXml = entries.get('xl/sharedStrings.xml')?.toString('utf8');
   const sharedStrings = sharedXml ? parseSharedStrings(sharedXml) : [];
 
-  // Optional _HANDOFF_META key/value sheet
   const meta: Record<string, string> = {};
   const metaSheet = sheets.find(
-    (s) => s.name.trim().toUpperCase() === ELIGIBILITY_META_SHEET_NAME,
+    (s) => s.name.trim().toUpperCase() === opts.metaSheetName,
   );
   if (metaSheet) {
     const metaBuf = entries.get(metaSheet.targetPath);
@@ -293,7 +325,7 @@ export async function parseEligibilityWorkbookDirect(
         if (vCell?.isFormula) {
           throw new ExcelSecurityError(
             'EXCEL_META_FORMULA_FORBIDDEN',
-            `Metadata field "${k}" in _HANDOFF_META contains a formula, which is not permitted.`,
+            `Metadata field "${k}" in ${opts.metaSheetName} contains a formula, which is not permitted.`,
             422,
           );
         }
@@ -302,35 +334,33 @@ export async function parseEligibilityWorkbookDirect(
     }
   }
 
-  // Select primary data sheet (explicit request > ELIGIBLE_ROSTER > first visible non-meta/non-instructions sheet)
   const visibleDataSheets = sheets.filter(
     (s) =>
       !s.hidden &&
-      s.name.trim().toUpperCase() !== ELIGIBILITY_META_SHEET_NAME &&
+      s.name.trim().toUpperCase() !== opts.metaSheetName &&
       s.name.trim().toUpperCase() !== 'INSTRUCTIONS',
   );
   let targetSheet: SheetInfo | undefined;
-  if (preferredSheetName) {
+  if (opts.preferredSheetName) {
     targetSheet = sheets.find(
-      (s) => s.name.trim().toLowerCase() === preferredSheetName.trim().toLowerCase(),
+      (s) => s.name.trim().toLowerCase() === opts.preferredSheetName!.trim().toLowerCase(),
     );
     if (!targetSheet) {
       throw new ExcelSecurityError(
         'EXCEL_SHEET_NOT_FOUND',
-        `Worksheet "${preferredSheetName}" was not found in this workbook.`,
+        `Worksheet "${opts.preferredSheetName}" was not found in this workbook.`,
         422,
       );
     }
   } else {
     targetSheet =
-      sheets.find(
-        (s) => s.name.trim().toUpperCase() === ELIGIBILITY_PRIMARY_SHEET_NAME,
-      ) ?? visibleDataSheets[0];
+      sheets.find((s) => s.name.trim().toUpperCase() === opts.primarySheetName) ??
+      visibleDataSheets[0];
   }
   if (!targetSheet) {
     throw new ExcelSecurityError(
       'EXCEL_NO_DATA_SHEET',
-      'Workbook does not contain a visible eligibility roster worksheet.',
+      `Workbook does not contain a visible ${opts.emptyLabel} worksheet.`,
       422,
     );
   }
@@ -364,6 +394,34 @@ export async function parseEligibilityWorkbookDirect(
     );
   }
 
+  return {
+    targetSheetName: targetSheet.name,
+    availableSheets: visibleDataSheets.map((s) => s.name),
+    meta,
+    allRows,
+  };
+}
+
+/**
+ * Dual-layer OOXML parser:
+ * 1. Streaming `yauzl@3.4.0` pre-flight (actual byte/ratio/macro/XXE/encryption guards).
+ * 2. Strict raw XML cell inspector preserving exact string leading zeros, detecting
+ *    `<f>` formulas even when cached values look valid, and refusing numeric coercion.
+ * 3. Structural cross-check via `read-excel-file/node` (`9.3.29`).
+ */
+export async function parseEligibilityWorkbookDirect(
+  buffer: Buffer,
+  limits: ExcelUploadLimits,
+  preferredSheetName?: string | null,
+): Promise<ParsedEligibilityWorkbook> {
+  const { targetSheetName, availableSheets, meta, allRows } =
+    await extractSafeWorkbookSheet(buffer, limits, {
+      metaSheetName: ELIGIBILITY_META_SHEET_NAME,
+      primarySheetName: ELIGIBILITY_PRIMARY_SHEET_NAME,
+      preferredSheetName,
+      emptyLabel: 'eligibility roster',
+    });
+
   // Locate header row (first row containing a recognized "Roll Number" header)
   let headerRowIdx = -1;
   let columnMap: ParsedEligibilityWorkbook['columnMap'] | null = null;
@@ -386,7 +444,7 @@ export async function parseEligibilityWorkbookDirect(
   if (headerRowIdx === -1 || !columnMap) {
     throw new ExcelSecurityError(
       'EXCEL_MISSING_REQUIRED_HEADER',
-      `Worksheet "${targetSheet.name}" is missing the required "Roll Number" column header. Download the standardized template and try again.`,
+      `Worksheet "${targetSheetName}" is missing the required "Roll Number" column header. Download the standardized template and try again.`,
       422,
     );
   }
@@ -396,7 +454,7 @@ export async function parseEligibilityWorkbookDirect(
   if (dataRows.length === 0) {
     throw new ExcelSecurityError(
       'EXCEL_NO_DATA_ROWS',
-      `Worksheet "${targetSheet.name}" contains headers but zero student rows.`,
+      `Worksheet "${targetSheetName}" contains headers but zero student rows.`,
       422,
     );
   }
@@ -409,8 +467,8 @@ export async function parseEligibilityWorkbookDirect(
   }
 
   return {
-    selectedSheetName: targetSheet.name,
-    availableSheets: visibleDataSheets.map((s) => s.name),
+    selectedSheetName: targetSheetName,
+    availableSheets,
     meta,
     headerRowNumber: headerRow.excelRowNumber,
     columnMap,
@@ -418,7 +476,213 @@ export async function parseEligibilityWorkbookDirect(
   };
 }
 
+/**
+ * Dual-layer parser for Bulk Verified Academic Register Sync workbooks (Task 5.2b).
+ * Explicitly flags forbidden PlaceD-derived and unauthorized non-register headers.
+ */
+export async function parseAcademicRegisterWorkbookDirect(
+  buffer: Buffer,
+  limits: ExcelUploadLimits,
+  preferredSheetName?: string | null,
+): Promise<ParsedRegisterSyncWorkbook> {
+  const { targetSheetName, availableSheets, meta, allRows } =
+    await extractSafeWorkbookSheet(buffer, limits, {
+      metaSheetName: REGISTER_SYNC_META_SHEET_NAME,
+      primarySheetName: REGISTER_SYNC_PRIMARY_SHEET_NAME,
+      preferredSheetName,
+      emptyLabel: 'academic register',
+    });
+
+  let headerRowIdx = -1;
+  let columnMap: ParsedRegisterSyncWorkbook['columnMap'] | null = null;
+  let unauthorizedHeaders: ParsedRegisterSyncWorkbook['unauthorizedHeaders'] = [];
+
+  for (let i = 0; i < Math.min(allRows.length, 5); i += 1) {
+    const row = allRows[i]!;
+    const candidate: Partial<Record<RegisterSyncColumnKey, number>> = {};
+    const bad: ParsedRegisterSyncWorkbook['unauthorizedHeaders'] = [];
+    for (const [colIdx, cell] of row.cells.entries()) {
+      if (cell.kind !== 'string' || cell.isFormula) continue;
+      const rawHeader = cell.rawValue.trim();
+      if (!rawHeader) continue;
+      const norm = normalizeHeader(rawHeader);
+      if ((PLACED_DERIVED_FORBIDDEN_HEADERS as readonly string[]).some((h) => normalizeHeader(h) === norm)) {
+        bad.push({ header: rawHeader, reason: 'PLACED_DERIVED' });
+        continue;
+      }
+      if ((UNAUTHORIZED_REGISTER_HEADERS as readonly string[]).some((h) => normalizeHeader(h) === norm)) {
+        bad.push({ header: rawHeader, reason: 'UNAUTHORIZED' });
+        continue;
+      }
+      const key = matchRegisterHeaderKey(rawHeader);
+      if (key !== null) {
+        if (candidate[key] === undefined) candidate[key] = colIdx;
+      } else {
+        bad.push({ header: rawHeader, reason: 'UNAUTHORIZED' });
+      }
+    }
+    if (candidate.rollNumber !== undefined) {
+      headerRowIdx = i;
+      columnMap = candidate as ParsedRegisterSyncWorkbook['columnMap'];
+      unauthorizedHeaders = bad;
+      break;
+    }
+  }
+  if (headerRowIdx === -1 || !columnMap) {
+    throw new ExcelSecurityError(
+      'EXCEL_MISSING_REQUIRED_HEADER',
+      `Worksheet "${targetSheetName}" is missing the required "Roll Number" column header. Download the standardized Academic Register Sync template and try again.`,
+      422,
+    );
+  }
+
+  const headerRow = allRows[headerRowIdx]!;
+  const dataRows = allRows.slice(headerRowIdx + 1);
+  if (dataRows.length === 0) {
+    throw new ExcelSecurityError(
+      'EXCEL_NO_DATA_ROWS',
+      `Worksheet "${targetSheetName}" contains headers but zero student rows.`,
+      422,
+    );
+  }
+  if (dataRows.length > limits.maxDataRows) {
+    throw new ExcelSecurityError(
+      'EXCEL_ROW_LIMIT_EXCEEDED',
+      `Workbook contains ${dataRows.length.toLocaleString('en-IN')} rows, exceeding the limit of ${limits.maxDataRows.toLocaleString('en-IN')}.`,
+      422,
+    );
+  }
+
+  return {
+    selectedSheetName: targetSheetName,
+    availableSheets,
+    meta,
+    headerRowNumber: headerRow.excelRowNumber,
+    columnMap,
+    unauthorizedHeaders,
+    dataRows,
+  };
+}
+
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Runs Academic Register Sync parsing inside the same isolated `worker_threads` sandbox.
+ */
+export async function parseAcademicRegisterWorkbookIsolated(
+  buffer: Buffer,
+  limits: ExcelUploadLimits,
+  preferredSheetName?: string | null,
+  timeoutMs = 15_000,
+): Promise<ParsedRegisterSyncWorkbook> {
+  const siblingWorker = path.resolve(MODULE_DIR, 'excel-parse-worker.js');
+  const workerPath = fs.existsSync(siblingWorker)
+    ? siblingWorker
+    : path.resolve(MODULE_DIR, '../../dist/excel/excel-parse-worker.js');
+  return new Promise<ParsedRegisterSyncWorkbook>((resolve, reject) => {
+    const worker = new Worker(workerPath, {
+      workerData: {
+        parserKind: 'register_sync',
+        bufferBytes: Uint8Array.from(buffer),
+        limits,
+        preferredSheetName: preferredSheetName ?? null,
+      },
+      resourceLimits: {
+        maxOldGenerationSizeMb: 256,
+        maxYoungGenerationSizeMb: 64,
+      },
+    });
+
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      void worker.terminate();
+      reject(
+        new ExcelSecurityError(
+          'EXCEL_PARSE_TIMEOUT',
+          'Workbook parsing exceeded the allowed time limit.',
+          422,
+        ),
+      );
+    }, timeoutMs);
+
+    worker.once(
+      'message',
+      (msg: {
+        ok: boolean;
+        data?: {
+          selectedSheetName: string;
+          availableSheets: string[];
+          meta: Record<string, string>;
+          headerRowNumber: number;
+          columnMap: ParsedRegisterSyncWorkbook['columnMap'];
+          unauthorizedHeaders: ParsedRegisterSyncWorkbook['unauthorizedHeaders'];
+          dataRows: Array<{
+            excelRowNumber: number;
+            cells: Array<[number, ParsedExcelCell]>;
+          }>;
+        };
+        error?: { code: string; message: string; status: number };
+      }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!msg.ok) {
+          reject(
+            new ExcelSecurityError(
+              msg.error?.code ?? 'INVALID_FILE_FORMAT',
+              msg.error?.message ?? 'Unable to parse workbook.',
+              msg.error?.status ?? 422,
+            ),
+          );
+          return;
+        }
+        const d = msg.data!;
+        resolve({
+          selectedSheetName: d.selectedSheetName,
+          availableSheets: d.availableSheets,
+          meta: d.meta,
+          headerRowNumber: d.headerRowNumber,
+          columnMap: d.columnMap,
+          unauthorizedHeaders: d.unauthorizedHeaders,
+          dataRows: d.dataRows.map((r) => ({
+            excelRowNumber: r.excelRowNumber,
+            cells: new Map(r.cells),
+          })),
+        });
+      },
+    );
+
+    worker.once('error', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(
+        new ExcelSecurityError(
+          'INVALID_FILE_FORMAT',
+          'Workbook failed isolated security parsing.',
+          422,
+        ),
+      );
+    });
+
+    worker.once('exit', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        reject(
+          new ExcelSecurityError(
+            'INVALID_FILE_FORMAT',
+            'Workbook parsing worker exited unexpectedly.',
+            422,
+          ),
+        );
+      }
+    });
+  });
+}
 
 /**
  * Executes workbook extraction & dual-layer parsing inside an isolated Node

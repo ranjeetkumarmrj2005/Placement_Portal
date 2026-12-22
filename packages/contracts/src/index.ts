@@ -46,6 +46,7 @@ export * from './records.js';
 export * from './resumes.js';
 export * from './drives.js';
 export * from './eligibility.js';
+export * from './register-sync.js';
 
 export const LOG_REDACTION_PATHS: readonly string[] = [
   'req.headers.authorization',

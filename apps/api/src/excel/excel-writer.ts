@@ -4,7 +4,12 @@ import {
   ELIGIBILITY_PRIMARY_SHEET_NAME,
   ELIGIBILITY_TEMPLATE_COLUMNS,
   neutralizeSpreadsheetText,
+  REGISTER_SYNC_META_SHEET_NAME,
+  REGISTER_SYNC_PRIMARY_SHEET_NAME,
+  REGISTER_SYNC_SCHEMA_VERSION,
+  REGISTER_SYNC_TEMPLATE_COLUMNS,
   type EligibilityRunEntryView,
+  type RegisterSyncEntryView,
 } from '@placemd/contracts';
 import writeXlsxFile, { type Row, type Sheet, type FileContent } from 'write-excel-file/node';
 
@@ -90,6 +95,164 @@ export async function buildEligibilityTemplateXlsx(params: {
         [textCell('7. Uploading and approving a roster sends ZERO automatic emails or invitations.')],
       ],
       columns: [{ width: 92 }],
+    },
+  ];
+
+  return writeXlsxFile(sheets).toBuffer();
+}
+
+/**
+ * Generates a standardized, formula-safe `.xlsx` template for Bulk Verified Academic
+ * Register Sync (Task 5.2b / PM-14). Marks `Roll Number` strictly as TEXT (`@`),
+ * documents blank-cell keep-existing semantics, M.Tech-only columns, and forbidden PlaceD fields.
+ */
+export async function buildAcademicRegisterTemplateXlsx(params: {
+  seasonCode: string;
+  seasonName: string;
+  sampleStudents: Array<{
+    rollNumber: string;
+    fullName: string;
+    branch: string;
+    programmeType: 'B_TECH' | 'M_TECH';
+  }>;
+}): Promise<Buffer> {
+  const headerRow: Row = REGISTER_SYNC_TEMPLATE_COLUMNS.map((col) => textCell(col, true));
+
+  const sampleRows: Row[] = params.sampleStudents.map((s) => [
+    textCell(s.rollNumber),
+    textCell(s.fullName),
+    textCell(s.branch),
+    textCell(s.programmeType === 'M_TECH' ? '2' : '6'),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+    textCell(''),
+  ]);
+
+  const sheets: Sheet<FileContent>[] = [
+    {
+      sheet: REGISTER_SYNC_PRIMARY_SHEET_NAME,
+      data: [headerRow, ...sampleRows],
+      columns: REGISTER_SYNC_TEMPLATE_COLUMNS.map((c) => ({
+        width: Math.max(16, Math.min(28, c.length + 6)),
+      })),
+    },
+    {
+      sheet: REGISTER_SYNC_META_SHEET_NAME,
+      data: [
+        [textCell('key', true), textCell('value', true)],
+        [textCell('schema_version'), textCell(REGISTER_SYNC_SCHEMA_VERSION)],
+        [textCell('season_id'), textCell(params.seasonCode)],
+        [textCell('source_revision'), textCell(`Academic-${params.seasonCode}-r1`)],
+        [textCell('prepared_at_utc'), textCell(new Date().toISOString())],
+      ],
+      columns: [{ width: 22 }, { width: 32 }],
+    },
+    {
+      sheet: 'INSTRUCTIONS',
+      data: [
+        [textCell('NIT Delhi Placement Portal — Bulk Verified Academic Register Sync Instructions', true)],
+        [textCell(`Target Season: ${params.seasonName} (${params.seasonCode})`)],
+        [textCell('')],
+        [textCell('1. Format Roll Number as TEXT (@) so leading zeros are preserved. Numeric/scientific values are rejected.')],
+        [textCell('2. Do NOT use Excel formulas (=, +, -, @) in any cell.')],
+        [textCell('3. BLANK CELLS KEEP EXISTING VALUES — blank cells NEVER erase or clear verified records.')],
+        [textCell('4. OMITTED STUDENTS ARE UNTOUCHED — absent students are never deleted, deactivated, or modified.')],
+        [textCell('5. Full Name is used solely as an identity cross-check against Roll Number to catch swapped IDs.')],
+        [textCell('6. Latest Semester and Semester CGPA (0.00–10.00) must be supplied together when updating CGPA.')],
+        [textCell('7. 10th Score, 12th Score, and Prior B.Tech CGPA (M.Tech only) require a matching Score Scale: PERCENTAGE, CGPA_10, or CGPA_4.')],
+        [textCell('8. Prior B.Tech Branch/Passing Year/Institution/CGPA/Score Scale/Work Experience/Academic Gaps apply to M.Tech students ONLY (do not use for current B.Tech CGPA).')],
+        [textCell('9. Active Backlog and Is PwD accept: Yes or No (true/false).')],
+        [textCell('10. FORBIDDEN COLUMNS: PlaceD-derived fields (Min Elligible CTC, Blocking, Non Blocking, Eligibility Verdict),')],
+        [textCell('    contact/PII columns (Personal Email, Contact Number, DOB, Address), Resume Link, and Verified Offers.')],
+        [textCell('11. Confirming this sync flags affected active rosters for review — sends ZERO emails, never auto-rejects students.')],
+      ],
+      columns: [{ width: 108 }],
+    },
+  ];
+
+  return writeXlsxFile(sheets).toBuffer();
+}
+
+/**
+ * Generates a formula-safe validation report `.xlsx` for a staged Bulk Academic Register Sync batch.
+ */
+export async function buildAcademicRegisterValidationReportXlsx(params: {
+  batchCode: string;
+  seasonCode: string;
+  sourceRevision: string;
+  entries: RegisterSyncEntryView[];
+}): Promise<Buffer> {
+  const header: Row = [
+    textCell('Row #', true),
+    textCell('Raw Roll Number', true),
+    textCell('Normalized Roll', true),
+    textCell('Uploaded Name', true),
+    textCell('Matched Name', true),
+    textCell('Outcome', true),
+    textCell('Severity', true),
+    textCell('Changed Fields', true),
+    textCell('Affected Roles', true),
+    textCell('Action / Message', true),
+  ];
+
+  const body: Row[] = params.entries.map((e) => [
+    textCell(String(e.rowNumber)),
+    textCell(e.rawRollNumber),
+    textCell(e.normalizedRollNumber),
+    textCell(e.uploadedFullName ?? ''),
+    textCell(e.matchedFullName ?? ''),
+    textCell(e.validationOutcome),
+    textCell(e.severity),
+    textCell(
+      e.diffs
+        .map((d) => `${d.label}: ${d.previousDisplay} -> ${d.proposedDisplay}`)
+        .join(' | '),
+    ),
+    textCell(String(e.affectedRolesCount)),
+    textCell(e.message),
+  ]);
+
+  const sheets: Sheet<FileContent>[] = [
+    {
+      sheet: 'VALIDATION_REPORT',
+      data: [header, ...body],
+      columns: [
+        { width: 8 },
+        { width: 20 },
+        { width: 18 },
+        { width: 22 },
+        { width: 22 },
+        { width: 28 },
+        { width: 16 },
+        { width: 48 },
+        { width: 14 },
+        { width: 60 },
+      ],
+    },
+    {
+      sheet: 'BATCH_SUMMARY',
+      data: [
+        [textCell('Batch Code', true), textCell(params.batchCode)],
+        [textCell('Season', true), textCell(params.seasonCode)],
+        [textCell('Source Revision', true), textCell(params.sourceRevision)],
+        [textCell('Generated At (UTC)', true), textCell(new Date().toISOString())],
+      ],
+      columns: [{ width: 22 }, { width: 38 }],
     },
   ];
 

@@ -27,6 +27,8 @@ export const PermissionActionSchema = z.enum([
   'drive.document_manage',
   'eligibility.read',
   'eligibility.manage',
+  'register_sync.read',
+  'register_sync.manage',
   'approval_guard.check',
   'admin.role_assignment.revoke',
   'admin.audit_events.read',

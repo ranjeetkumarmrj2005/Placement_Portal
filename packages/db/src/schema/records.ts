@@ -160,34 +160,116 @@ export const academicSemesterRecords = appSchema.table(
 );
 
 /**
- * Two-phase staged/confirmed bulk verified academic record updates (Refinement #5).
+ * Two-phase staged/confirmed bulk verified academic record updates (Task 5.2b / PM-14).
+ * Never mutates immutable registration snapshots, application versions, resume history,
+ * verified offers, or PlaceD-derived snapshots.
  */
 export const registerSyncBatches = appSchema.table(
   'register_sync_batches',
   {
     id: uuid('id').defaultRandom().primaryKey(),
+    batchCode: text('batch_code').notNull(),
     seasonId: uuid('season_id')
       .notNull()
       .references(() => placementSeasons.id, { onDelete: 'restrict' }),
+    sourceFilename: text('source_filename'),
     sourceRevision: text('source_revision').notNull(),
+    academicRegisterRev: integer('academic_register_rev'),
+    asOf: tzTimestamp('as_of'),
     fileSha256: text('file_sha256').notNull(),
     status: registerSyncBatchStatusEnum('status')
       .notNull()
       .default('STAGED_PREVIEW'),
     expectedBaseRevision: integer('expected_base_revision').notNull().default(0),
     previewTokenSha256: text('preview_token_sha256'),
+    staleWarning: boolean('stale_warning').notNull().default(false),
+    staleReasons: text('stale_reasons').array().notNull().default(sql`'{}'::text[]`),
+    errorSummary: text('error_summary'),
+    affectedDriveIds: uuid('affected_drive_ids').array().notNull().default(sql`'{}'::uuid[]`),
+    affectedDriveRoleIds: uuid('affected_drive_role_ids').array().notNull().default(sql`'{}'::uuid[]`),
+    idempotencyKey: text('idempotency_key'),
     stagedByUserId: uuid('staged_by_user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'restrict' }),
     confirmedByUserId: uuid('confirmed_by_user_id').references(() => users.id, {
       onDelete: 'restrict',
     }),
+    rejectedByUserId: uuid('rejected_by_user_id').references(() => users.id, {
+      onDelete: 'restrict',
+    }),
+    rejectedReason: text('rejected_reason'),
     summaryCounts: jsonb('summary_counts').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
     createdAt: tzTimestamp('created_at').notNull().default(sql`clock_timestamp()`),
     confirmedAt: tzTimestamp('confirmed_at'),
+    rejectedAt: tzTimestamp('rejected_at'),
   },
   (t) => [
+    unique('uq_register_sync_batches_code').on(t.batchCode),
+    unique('uq_register_sync_batches_season_id').on(t.seasonId, t.id),
+    uniqueIndex('uq_register_sync_batches_idem_key')
+      .on(t.seasonId, t.idempotencyKey)
+      .where(sql`${t.idempotencyKey} IS NOT NULL`),
     index('idx_register_sync_batches_season_status').on(t.seasonId, t.status),
+    check(
+      'chk_register_sync_batches_hash_len',
+      sql`char_length(${t.fileSha256}) = 64`,
+    ),
+    check(
+      'chk_register_sync_batches_base_rev_nonneg',
+      sql`${t.expectedBaseRevision} >= 0`,
+    ),
+  ],
+);
+
+/**
+ * Append-only row-level staged entries and field-level diffs for a bulk academic
+ * register synchronization batch (Task 5.2b / PM-14).
+ */
+export const registerSyncEntries = appSchema.table(
+  'register_sync_entries',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    batchId: uuid('batch_id').notNull(),
+    seasonId: uuid('season_id').notNull(),
+    rowNumber: integer('row_number').notNull(),
+    rawRollNumber: text('raw_roll_number').notNull(),
+    normalizedRollNumber: text('normalized_roll_number').notNull(),
+    seasonMembershipId: uuid('season_membership_id').references(
+      () => seasonMemberships.id,
+      { onDelete: 'restrict' },
+    ),
+    expectedStudentRegisterRev: integer('expected_student_register_rev'),
+    uploadedFullName: text('uploaded_full_name'),
+    validationOutcome: text('validation_outcome').notNull(),
+    severity: text('severity').notNull().default('OK'),
+    isBlocking: boolean('is_blocking').notNull().default(false),
+    hasChanges: boolean('has_changes').notNull().default(false),
+    hasCorrectionConflict: boolean('has_correction_conflict').notNull().default(false),
+    proposedValuesJson: jsonb('proposed_values_json').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+    fieldDiffsJson: jsonb('field_diffs_json').$type<Array<Record<string, unknown>>>().notNull().default(sql`'[]'::jsonb`),
+    conflictCorrectionIds: uuid('conflict_correction_ids').array().notNull().default(sql`'{}'::uuid[]`),
+    affectedDriveRoleIds: uuid('affected_drive_role_ids').array().notNull().default(sql`'{}'::uuid[]`),
+    message: text('message').notNull().default(''),
+    reasonCodes: text('reason_codes').array().notNull().default(sql`'{}'::text[]`),
+    createdAt: tzTimestamp('created_at').notNull().default(sql`clock_timestamp()`),
+  },
+  (t) => [
+    unique('uq_register_sync_entries_batch_row').on(t.batchId, t.rowNumber),
+    foreignKey({
+      name: 'fk_register_sync_entries_batch',
+      columns: [t.seasonId, t.batchId],
+      foreignColumns: [registerSyncBatches.seasonId, registerSyncBatches.id],
+    }).onDelete('restrict'),
+    index('idx_register_sync_entries_batch_outcome').on(t.batchId, t.validationOutcome),
+    check('chk_register_sync_entries_row_pos', sql`${t.rowNumber} >= 1`),
+    check(
+      'chk_register_sync_entries_severity',
+      sql`${t.severity} IN ('OK', 'WARNING', 'BLOCKING_ERROR')`,
+    ),
+    check(
+      'chk_register_sync_entries_outcome',
+      sql`${t.validationOutcome} IN ('MATCHED_CHANGED', 'MATCHED_UNCHANGED', 'DUPLICATE_IN_FILE', 'UNKNOWN_ROLL_NUMBER', 'WRONG_SEASON', 'MALFORMED_IDENTIFIER', 'AMBIGUOUS_MATCH', 'INVALID_VALUE', 'MISSING_SCORE_SCALE', 'PROGRAMME_FIELD_NOT_APPLICABLE', 'CORRECTION_CONFLICT', 'SELF_CONFLICT_BLOCKED')`,
+    ),
   ],
 );
 

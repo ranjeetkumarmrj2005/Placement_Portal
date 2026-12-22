@@ -49,6 +49,9 @@ const PERMISSION_MATRIX: Readonly<Record<PermissionAction, readonly RoleCode[]>>
     'drive.document_manage': ['COORDINATOR', 'ADMIN'],
     'eligibility.read': ['COORDINATOR', 'ADMIN'],
     'eligibility.manage': ['COORDINATOR', 'ADMIN'],
+    // Task 5.2b bulk academic register sync: ADMIN only (conservative Q02 default)
+    'register_sync.read': ['ADMIN'],
+    'register_sync.manage': ['ADMIN'],
     'approval_guard.check': ['COORDINATOR', 'ADMIN'],
     'admin.role_assignment.revoke': ['ADMIN'],
     'admin.audit_events.read': ['ADMIN'],

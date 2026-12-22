@@ -85,6 +85,7 @@ export async function applyLeastPrivilegeGrants(pool: Pool): Promise<void> {
       'drive_role_deadline_history',
       'drive_role_revisions',
       'drive_document_versions',
+      'register_sync_entries',
     ];
     for (const tbl of appAppendOnlyTables) {
       await client.query(`GRANT SELECT, INSERT ON TABLE "app"."${tbl}" TO portal_app`);
