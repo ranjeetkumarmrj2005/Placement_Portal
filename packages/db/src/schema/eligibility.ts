@@ -47,6 +47,19 @@ export const eligibilityHandoffRuns = appSchema.table(
     payloadSha256: text('payload_sha256').notNull(),
     status: handoffRunStatusEnum('status').notNull().default('STAGED_PREVIEW'),
     previewTokenSha256: text('preview_token_sha256'),
+    importMode: text('import_mode').notNull().default('FULL_REPLACEMENT'),
+    sourceFilename: text('source_filename'),
+    normalizedSetHash: text('normalized_set_hash'),
+    expectedBaseRosterRev: integer('expected_base_roster_rev').notNull().default(0),
+    totalRows: integer('total_rows').notNull().default(0),
+    validEligibleCount: integer('valid_eligible_count').notNull().default(0),
+    addedCount: integer('added_count').notNull().default(0),
+    retainedCount: integer('retained_count').notNull().default(0),
+    omittedFlaggedCount: integer('omitted_flagged_count').notNull().default(0),
+    explicitNeedsReviewCount: integer('explicit_needs_review_count').notNull().default(0),
+    explicitIneligibleCount: integer('explicit_ineligible_count').notNull().default(0),
+    staleReasons: text('stale_reasons').array().notNull().default(sql`'{}'::text[]`),
+    errorSummary: text('error_summary'),
     blockingErrorCount: integer('blocking_error_count').notNull().default(0),
     warningCount: integer('warning_count').notNull().default(0),
     staleWarning: boolean('stale_warning').notNull().default(false),
@@ -85,6 +98,10 @@ export const eligibilityHandoffRuns = appSchema.table(
       'chk_handoff_runs_payload_hash_len',
       sql`char_length(${t.payloadSha256}) = 64`,
     ),
+    check(
+      'chk_handoff_runs_import_mode',
+      sql`${t.importMode} IN ('FULL_REPLACEMENT', 'INCREMENTAL')`,
+    ),
   ],
 );
 
@@ -109,12 +126,22 @@ export const eligibilityHandoffEntries = appSchema.table(
     validationOutcome: eligibilityValidationOutcomeEnum(
       'validation_outcome',
     ).notNull(),
+    severity: text('severity').notNull().default('OK'),
+    isBlocking: boolean('is_blocking').notNull().default(false),
+    uploadedFullName: text('uploaded_full_name'),
+    uploadedBranch: text('uploaded_branch'),
+    message: text('message').notNull().default(''),
     reasonCodes: text('reason_codes').array().notNull().default(sql`'{}'::text[]`),
     createdAt: tzTimestamp('created_at').notNull().default(sql`clock_timestamp()`),
   },
   (t) => [
+    unique('uq_handoff_entries_run_row').on(t.handoffRunId, t.rowNumber),
     index('idx_handoff_entries_run_outcome').on(t.handoffRunId, t.validationOutcome),
     check('chk_handoff_entries_row_pos', sql`${t.rowNumber} >= 1`),
+    check(
+      'chk_handoff_entries_severity',
+      sql`${t.severity} IN ('OK', 'WARNING', 'BLOCKING_ERROR')`,
+    ),
   ],
 );
 

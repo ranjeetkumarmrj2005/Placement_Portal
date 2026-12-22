@@ -12,6 +12,7 @@ import { AppModule } from './app.module.js';
 import { registerPrivateCachePolicy } from './auth/cache-policy.js';
 import { registerPdfBodyParser } from './drives/pdf-storage.service.js';
 import { loadApiEnv } from './env.js';
+import { registerXlsxBodyParser } from './excel/excel-limits.js';
 
 async function bootstrap(): Promise<void> {
   const env = loadApiEnv(process.env);
@@ -36,10 +37,17 @@ async function bootstrap(): Promise<void> {
   await app.register(fastifyCors, {
     origin: [...env.allowedOrigins],
     credentials: true,
-    allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Request-Id', 'X-Document-Meta'],
+    allowedHeaders: [
+      'Content-Type',
+      'X-CSRF-Token',
+      'X-Request-Id',
+      'X-Document-Meta',
+      'X-Eligibility-Meta',
+    ],
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
   registerPdfBodyParser(app.getHttpAdapter().getInstance());
+  registerXlsxBodyParser(app.getHttpAdapter().getInstance(), env.excelUploadLimits.maxFileBytes);
   registerPrivateCachePolicy(app.getHttpAdapter().getInstance());
 
   await app.listen(env.API_PORT, env.API_HOST);

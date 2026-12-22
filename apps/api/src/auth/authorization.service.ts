@@ -47,6 +47,8 @@ const PERMISSION_MATRIX: Readonly<Record<PermissionAction, readonly RoleCode[]>>
     'drive.assign_coordinator': ['COORDINATOR', 'ADMIN'],
     'drive.document_read': ['COORDINATOR', 'ADMIN'],
     'drive.document_manage': ['COORDINATOR', 'ADMIN'],
+    'eligibility.read': ['COORDINATOR', 'ADMIN'],
+    'eligibility.manage': ['COORDINATOR', 'ADMIN'],
     'approval_guard.check': ['COORDINATOR', 'ADMIN'],
     'admin.role_assignment.revoke': ['ADMIN'],
     'admin.audit_events.read': ['ADMIN'],

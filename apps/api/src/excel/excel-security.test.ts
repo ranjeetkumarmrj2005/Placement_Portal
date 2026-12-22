@@ -1,0 +1,386 @@
+import zlib from 'node:zlib';
+import { DEFAULT_EXCEL_UPLOAD_LIMITS, neutralizeSpreadsheetText } from '@placemd/contracts';
+import { describe, expect, it } from 'vitest';
+import { sanitizeXlsxFilename } from './excel-limits.js';
+import {
+  buildEligibilityTemplateXlsx,
+  buildValidationReportXlsx,
+} from './excel-writer.js';
+import {
+  parseEligibilityWorkbookDirect,
+  parseEligibilityWorkbookIsolated,
+} from './ooxml-parser.js';
+import { ExcelSecurityError, extractSafeOoxmlEntries } from './zip-preflight.js';
+
+interface ZipFileSpec {
+  name: string;
+  content: Buffer;
+  compression?: 0 | 8;
+  gpFlag?: number;
+  spoofUncompressedSize?: number;
+}
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i]!;
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildMinimalZip(files: ZipFileSpec[]): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const f of files) {
+    const nameBuf = Buffer.from(f.name, 'utf8');
+    const method = f.compression ?? 8;
+    const comp = method === 8 ? zlib.deflateRawSync(f.content) : f.content;
+    const crc = crc32(f.content);
+    const gpFlag = f.gpFlag ?? 0;
+    const declaredUncomp = f.spoofUncompressedSize ?? f.content.length;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(gpFlag, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt16LE(0, 10);
+    lfh.writeUInt16LE(0, 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(comp.length, 18);
+    lfh.writeUInt32LE(declaredUncomp, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    localParts.push(lfh, nameBuf, comp);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(gpFlag, 8);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt16LE(0, 12);
+    cdh.writeUInt16LE(0, 14);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(comp.length, 20);
+    cdh.writeUInt32LE(declaredUncomp, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(offset, 42);
+    centralParts.push(cdh, nameBuf);
+
+    offset += lfh.length + nameBuf.length + comp.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+function minimalOoxmlFiles(sheetXml: string, extra: ZipFileSpec[] = []): ZipFileSpec[] {
+  return [
+    {
+      name: '[Content_Types].xml',
+      content: Buffer.from(
+        `<?xml version="1.0" encoding="UTF-8"?>` +
+          `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+          `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+          `<Default Extension="xml" ContentType="application/xml"/>` +
+          `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+          `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+          `</Types>`,
+      ),
+    },
+    {
+      name: '_rels/.rels',
+      content: Buffer.from(
+        `<?xml version="1.0" encoding="UTF-8"?>` +
+          `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+          `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+          `</Relationships>`,
+      ),
+    },
+    {
+      name: 'xl/workbook.xml',
+      content: Buffer.from(
+        `<?xml version="1.0" encoding="UTF-8"?>` +
+          `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+          `<sheets><sheet name="ELIGIBLE_ROSTER" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      ),
+    },
+    {
+      name: 'xl/_rels/workbook.xml.rels',
+      content: Buffer.from(
+        `<?xml version="1.0" encoding="UTF-8"?>` +
+          `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+          `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+          `</Relationships>`,
+      ),
+    },
+    {
+      name: 'xl/worksheets/sheet1.xml',
+      content: Buffer.from(sheetXml),
+    },
+    ...extra,
+  ];
+}
+
+function sheetWithRows(rowsXml: string): string {
+  return (
+    `<?xml version="1.0" encoding="UTF-8"?>` +
+    `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+    `<sheetData>${rowsXml}</sheetData></worksheet>`
+  );
+}
+
+describe('Excel security pre-flight, OOXML formula detection & template round-trip', () => {
+  it('round-trips generated template preserving leading zeros and _HANDOFF_META', async () => {
+    const buf = await buildEligibilityTemplateXlsx({
+      seasonCode: '2026-27',
+      driveCode: 'DRV-TEST-01',
+      companyName: 'Kestrel Robotics',
+      roleCode: 'ROLE-TEST-01',
+      roleTitle: 'Systems Engineer',
+      sampleStudents: [
+        { rollNumber: '00123', fullName: 'Aarav Zero', branch: 'CSE' },
+        { rollNumber: '26DEMO002', fullName: 'Meera Test', branch: 'ECE' },
+      ],
+    });
+
+    const parsed = await parseEligibilityWorkbookDirect(buf, DEFAULT_EXCEL_UPLOAD_LIMITS);
+    expect(parsed.selectedSheetName).toBe('ELIGIBLE_ROSTER');
+    expect(parsed.meta.season_id).toBe('2026-27');
+    expect(parsed.meta.drive_id).toBe('DRV-TEST-01');
+    expect(parsed.meta.drive_role_id).toBe('ROLE-TEST-01');
+    expect(parsed.dataRows).toHaveLength(2);
+    expect(parsed.dataRows[0]!.cells.get(parsed.columnMap.rollNumber)).toMatchObject({
+      kind: 'string',
+      rawValue: '00123',
+      isFormula: false,
+    });
+  });
+
+  it('detects <f> formula cells even when cached <v> value is a valid string', async () => {
+    const buf = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Eligibility Verdict</t></is></c></row>` +
+            `<row r="2"><c r="A2" t="str"><f>CONCAT("26DEMO","001")</f><v>26DEMO001</v></c><c r="B2" t="inlineStr"><is><t>ELIGIBLE</t></is></c></row>`,
+        ),
+      ),
+    );
+    const parsed = await parseEligibilityWorkbookDirect(buf, DEFAULT_EXCEL_UPLOAD_LIMITS);
+    const cell = parsed.dataRows[0]!.cells.get(parsed.columnMap.rollNumber)!;
+    expect(cell.isFormula).toBe(true);
+    expect(cell.formulaText).toContain('CONCAT');
+  });
+
+  it('preserves numeric and scientific roll numbers as kind=number so API rejects them', async () => {
+    const buf = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c></row>` +
+            `<row r="2"><c r="A2"><v>2.60E+07</v></c></row>` +
+            `<row r="3"><c r="A3" t="n"><v>123</v></c></row>`,
+        ),
+      ),
+    );
+    const parsed = await parseEligibilityWorkbookDirect(buf, DEFAULT_EXCEL_UPLOAD_LIMITS);
+    expect(parsed.dataRows[0]!.cells.get(0)?.kind).toBe('number');
+    expect(parsed.dataRows[1]!.cells.get(0)?.kind).toBe('number');
+  });
+
+  it('rejects non-ZIP payloads (.csv, .xls, plain text, empty)', async () => {
+    await expect(
+      extractSafeOoxmlEntries(Buffer.from('Roll Number\n26DEMO001'), DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'INVALID_FILE_FORMAT' });
+    await expect(
+      extractSafeOoxmlEntries(Buffer.alloc(0), DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_EMPTY' });
+    expect(() => sanitizeXlsxFilename('macro.xlsm')).toThrow();
+    expect(() => sanitizeXlsxFilename('legacy.xls')).toThrow();
+    expect(() => sanitizeXlsxFilename('roster.csv')).toThrow();
+    expect(() => sanitizeXlsxFilename('bad\r\nname.xlsx')).toThrow();
+  });
+
+  it('rejects oversized uploads, >200 ZIP entries, encrypted entries, macros, path traversal, external rels, and XXE', async () => {
+    // 1. >5 MiB
+    const tooBig = Buffer.alloc(DEFAULT_EXCEL_UPLOAD_LIMITS.maxFileBytes + 1, 0x50);
+    await expect(extractSafeOoxmlEntries(tooBig, DEFAULT_EXCEL_UPLOAD_LIMITS)).rejects.toMatchObject({
+      code: 'EXCEL_FILE_TOO_LARGE',
+      status: 413,
+    });
+
+    // 2. >200 entries
+    const manyEntries: ZipFileSpec[] = minimalOoxmlFiles(
+      sheetWithRows(`<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c></row>`),
+    );
+    for (let i = 0; i < 205; i += 1) {
+      manyEntries.push({ name: `xl/pad_${i}.txt`, content: Buffer.from('x') });
+    }
+    await expect(
+      extractSafeOoxmlEntries(buildMinimalZip(manyEntries), DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_TOO_MANY_ENTRIES' });
+
+    // 3. Encrypted flag bit 0
+    const enc = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(`<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c></row>`),
+      ).map((f, idx) => (idx === 0 ? { ...f, gpFlag: 0x01 } : f)),
+    );
+    await expect(extractSafeOoxmlEntries(enc, DEFAULT_EXCEL_UPLOAD_LIMITS)).rejects.toMatchObject({
+      code: 'EXCEL_ENCRYPTED_NOT_ALLOWED',
+    });
+
+    // 4. Macro vbaProject.bin
+    const macro = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(`<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c></row>`),
+        [{ name: 'xl/vbaProject.bin', content: Buffer.from('macro') }],
+      ),
+    );
+    await expect(extractSafeOoxmlEntries(macro, DEFAULT_EXCEL_UPLOAD_LIMITS)).rejects.toMatchObject({
+      code: 'EXCEL_MACROS_OR_EMBEDS_FORBIDDEN',
+    });
+
+    // 5. Path traversal
+    const trav = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(`<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c></row>`),
+        [{ name: '../evil.xml', content: Buffer.from('<x/>') }],
+      ),
+    );
+    await expect(
+      extractSafeOoxmlEntries(trav, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toBeInstanceOf(ExcelSecurityError);
+
+    // 6. External relationships
+    const extFiles = minimalOoxmlFiles(
+      sheetWithRows(`<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c></row>`),
+    ).map((f) =>
+      f.name === 'xl/_rels/workbook.xml.rels'
+        ? {
+            ...f,
+            content: Buffer.from(
+              `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+                `<Relationship Id="rId1" Type="external" Target="https://evil.invalid/x.xlsx" TargetMode="External"/>` +
+                `</Relationships>`,
+            ),
+          }
+        : f,
+    );
+    await expect(
+      extractSafeOoxmlEntries(buildMinimalZip(extFiles), DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_EXTERNAL_LINKS_FORBIDDEN' });
+
+    // 7. XXE / DTD entity declaration
+    const xxe = buildMinimalZip(
+      minimalOoxmlFiles(
+        `<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><worksheet/>`,
+      ),
+    );
+    await expect(extractSafeOoxmlEntries(xxe, DEFAULT_EXCEL_UPLOAD_LIMITS)).rejects.toMatchObject({
+      code: 'EXCEL_UNSAFE_XML',
+    });
+  });
+
+  it('defeats both declared and spoofed central-directory zip bombs via streamed byte counting', async () => {
+    const bombContent = Buffer.alloc(1_000_000, 'A'); // compresses > 100:1!
+    const declaredBomb = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(`<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c></row>`),
+        [{ name: 'xl/bomb.xml', content: bombContent }],
+      ),
+    );
+    await expect(
+      extractSafeOoxmlEntries(declaredBomb, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toBeInstanceOf(ExcelSecurityError);
+
+    // Spoof header uncompressedSize=10 while actual inflated stream is 1,000,000 bytes!
+    const spoofedBomb = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(`<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c></row>`),
+        [{ name: 'xl/bomb.xml', content: bombContent, spoofUncompressedSize: 10 }],
+      ),
+    );
+    await expect(
+      extractSafeOoxmlEntries(spoofedBomb, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toBeInstanceOf(ExcelSecurityError);
+  });
+
+  it('neutralizes formula prefixes in generated validation report .xlsx', async () => {
+    expect(neutralizeSpreadsheetText('=cmd|\'/C calc\'!A0')).toBe("'=cmd|'/C calc'!A0");
+    expect(neutralizeSpreadsheetText('+1+2')).toBe("'+1+2");
+    expect(neutralizeSpreadsheetText('-1+2')).toBe("'-1+2");
+    expect(neutralizeSpreadsheetText('@SUM(A1)')).toBe("'@SUM(A1)");
+
+    const reportBuf = await buildValidationReportXlsx({
+      handoffRunCode: 'HR-2026-27-TEST',
+      roleTitle: 'Systems Engineer',
+      sourceRevision: 'Rev1',
+      entries: [
+        {
+          id: 'e1',
+          rowNumber: 2,
+          rawRollNumber: '=HYPERLINK("https://evil.invalid")',
+          normalizedRollNumber: '',
+          uploadedFullName: '+Attack Name',
+          uploadedBranch: 'CSE',
+          matchedFullName: null,
+          matchedBranch: null,
+          verdict: 'NEEDS_REVIEW',
+          validationOutcome: 'MALFORMED_IDENTIFIER',
+          severity: 'BLOCKING_ERROR',
+          isBlocking: true,
+          reasonCodes: ['FORMULA_PREFIX_NOT_ALLOWED'],
+          message: 'Roll Number starts with a formula-like prefix.',
+          diffBucket: 'ERROR',
+        },
+      ],
+    });
+    const entries = await extractSafeOoxmlEntries(reportBuf, DEFAULT_EXCEL_UPLOAD_LIMITS);
+    expect(entries.get('xl/workbook.xml')!.toString('utf8')).toContain('VALIDATION_REPORT');
+    const sheetXml = entries.get('xl/worksheets/sheet1.xml')!.toString('utf8');
+    const sharedXml = entries.get('xl/sharedStrings.xml')!.toString('utf8');
+    expect(sheetXml).not.toContain('<f>');
+    expect(sharedXml).toContain("'=HYPERLINK");
+    expect(sharedXml).toContain("'+Attack Name");
+  });
+
+  it('parses a 2,000-row cohort workbook inside the isolated worker thread quickly', async () => {
+    const rows: string[] = [
+      `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Full Name</t></is></c><c r="C1" t="inlineStr"><is><t>Branch</t></is></c><c r="D1" t="inlineStr"><is><t>Eligibility Verdict</t></is></c></row>`,
+    ];
+    for (let i = 1; i <= 2000; i += 1) {
+      const roll = `26PERF${String(i).padStart(4, '0')}`;
+      rows.push(
+        `<row r="${i + 1}"><c r="A${i + 1}" t="inlineStr"><is><t>${roll}</t></is></c><c r="B${i + 1}" t="inlineStr"><is><t>Student ${i}</t></is></c><c r="C${i + 1}" t="inlineStr"><is><t>CSE</t></is></c><c r="D${i + 1}" t="inlineStr"><is><t>ELIGIBLE</t></is></c></row>`,
+      );
+    }
+    const buf = buildMinimalZip(minimalOoxmlFiles(sheetWithRows(rows.join(''))));
+    const t0 = performance.now();
+    const parsed = await parseEligibilityWorkbookIsolated(buf, DEFAULT_EXCEL_UPLOAD_LIMITS);
+    const elapsedMs = Math.round(performance.now() - t0);
+    expect(parsed.dataRows).toHaveLength(2000);
+    expect(parsed.dataRows[1999]!.cells.get(0)?.rawValue).toBe('26PERF2000');
+    expect(elapsedMs).toBeLessThan(10_000);
+    process.stdout.write(`[excel-security] 2,000-row worker parse completed in ${elapsedMs}ms\n`);
+  });
+});

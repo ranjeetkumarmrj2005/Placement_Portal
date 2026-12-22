@@ -45,6 +45,7 @@ export * from './registration.js';
 export * from './records.js';
 export * from './resumes.js';
 export * from './drives.js';
+export * from './eligibility.js';
 
 export const LOG_REDACTION_PATHS: readonly string[] = [
   'req.headers.authorization',
@@ -89,4 +90,7 @@ export const LOG_REDACTION_PATHS: readonly string[] = [
   '*.supporting_ref_url',
   '*.storageKey',
   '*.storage_key',
+  '*.previewToken',
+  '*.preview_token',
+  '*.rawRollNumber',
 ];

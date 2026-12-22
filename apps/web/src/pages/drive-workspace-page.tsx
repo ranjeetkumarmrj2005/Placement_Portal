@@ -49,6 +49,7 @@ import {
   recruitmentStageBadge,
 } from '../components/drives/drive-display.js';
 import { DriveDocumentsPanel } from '../components/drives/drive-documents-panel.js';
+import { EligibilityPanel } from '../components/drives/eligibility-panel.js';
 import { PortalShell } from '../components/layout/portal-shell.js';
 import { Badge } from '../components/ui/badge.js';
 import { Button } from '../components/ui/button.js';
@@ -1932,19 +1933,13 @@ export function DriveWorkspacePage({ driveId }: { driveId: string }) {
 
             {/* Progressive Tabs (honest placeholders without fake data or jargon) */}
             <TabsContent value="eligibility" className="mt-4">
-              <div className="rounded-lg border border-civic-border-soft bg-white p-8">
-                {drive.peerDataHiddenForSelfConflict ? (
-                  <EmptyState
-                    title="Restricted while participating"
-                    description="Individual eligibility rosters are hidden because you are a candidate in this drive."
-                  />
-                ) : (
-                  <EmptyState
-                    title="Eligibility rosters coming next"
-                    description="Versioned eligibility imports, validation previews, and review requests will appear here as this drive moves forward."
-                  />
-                )}
-              </div>
+              {session ? (
+                <EligibilityPanel
+                  drive={drive}
+                  csrfToken={session.csrfToken}
+                  onDriveChanged={() => void runFetch()}
+                />
+              ) : null}
             </TabsContent>
 
             <TabsContent value="applications" className="mt-4">

@@ -8,12 +8,16 @@ import {
   type CancelDriveOrRoleRequest,
   type ChangeDriveRoleDeadlineRequest,
   type CloseDriveRoleRequest,
+  type ConfirmEligibilityRunRequest,
   type CorrectionRequestItem,
   type CreateDriveRequest,
   type CreateDriveRoleRequest,
+  type DiscardEligibilityRunRequest,
   type DriveDetailView,
   type DriveDirectoryResponse,
+  type EligibilityRunPreviewView,
   type ListDrivesQuery,
+  type PreviewFilter,
   type PublishDriveRoleRequest,
   type RegistrationDraftSaveRequest,
   type RegistrationReceipt,
@@ -22,10 +26,13 @@ import {
   type ReviewCorrectionDecision,
   type ReviewerCorrectionItem,
   type RevokeDriveAssignmentRequest,
+  type RoleEligibilityWorkspaceView,
+  type RosterRevisionComparisonView,
   type SeasonRegistrationView,
   type SessionResponse,
   type SetCommonDeadlineRequest,
   type StaffOptionsResponse,
+  type StageEligibilityMeta,
   type StudentRecordsView,
   type StudentResumesView,
   type StudentSeasonSummary,
@@ -538,5 +545,140 @@ export const portalApi = {
 
   getDriveDocumentDownloadUrl(driveId: string, documentId: string, versionNo: number): string {
     return `/api/drives/${encodeURIComponent(driveId)}/documents/${encodeURIComponent(documentId)}/versions/${versionNo}/download`;
+  },
+
+  /* -------------------- Task 5.2a Eligibility Import -------------------- */
+
+  getEligibilityWorkspace(
+    driveId: string,
+    roleId: string,
+    params: {
+      search?: string;
+      status?: string;
+      sortBy?: 'rollNumber' | 'fullName' | 'branch' | 'status' | 'updatedAt';
+      sortDir?: 'asc' | 'desc';
+      page?: number;
+      pageSize?: number;
+    } = {},
+  ): Promise<RoleEligibilityWorkspaceView> {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set('search', params.search);
+    if (params.status) qs.set('status', params.status);
+    if (params.sortBy) qs.set('sortBy', params.sortBy);
+    if (params.sortDir) qs.set('sortDir', params.sortDir);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+    const q = qs.toString();
+    return requestJson<RoleEligibilityWorkspaceView>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/eligibility${q ? `?${q}` : ''}`,
+    );
+  },
+
+  getEligibilityTemplateUrl(driveId: string, roleId: string): string {
+    return `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/eligibility/template`;
+  },
+
+  getEligibilityReportUrl(driveId: string, roleId: string, runId: string): string {
+    return `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/eligibility/runs/${encodeURIComponent(runId)}/report`;
+  },
+
+  async stageEligibilityImport(
+    driveId: string,
+    roleId: string,
+    meta: StageEligibilityMeta,
+    file: File,
+    csrfToken: string,
+  ): Promise<EligibilityRunPreviewView> {
+    const startEpoch = getClientAuthEpoch();
+    const res = await fetch(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/eligibility/runs/stage`,
+      {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          'Content-Type':
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'X-Eligibility-Meta': encodeURIComponent(JSON.stringify(meta)),
+          [CSRF_HEADER_NAME]: csrfToken,
+        },
+        body: file,
+      },
+    );
+    if (getClientAuthEpoch() !== startEpoch) {
+      throw new StaleAuthResponseError();
+    }
+    const text = await res.text();
+    const parsed = text ? (JSON.parse(text) as unknown) : {};
+    if (!res.ok) {
+      throw new ApiClientError(res.status, parsed as Partial<ApiError>);
+    }
+    return parsed as EligibilityRunPreviewView;
+  },
+
+  getEligibilityRunPreview(
+    driveId: string,
+    roleId: string,
+    runId: string,
+    params: { filter?: PreviewFilter; search?: string; page?: number; pageSize?: number } = {},
+  ): Promise<EligibilityRunPreviewView> {
+    const qs = new URLSearchParams();
+    if (params.filter) qs.set('filter', params.filter);
+    if (params.search) qs.set('search', params.search);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+    const q = qs.toString();
+    return requestJson<EligibilityRunPreviewView>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/eligibility/runs/${encodeURIComponent(runId)}/preview${q ? `?${q}` : ''}`,
+    );
+  },
+
+  confirmEligibilityRun(
+    driveId: string,
+    roleId: string,
+    runId: string,
+    payload: ConfirmEligibilityRunRequest,
+    csrfToken: string,
+  ): Promise<{
+    workspace: RoleEligibilityWorkspaceView;
+    revisionNo: number;
+    idempotentReplay: boolean;
+  }> {
+    return requestJson(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/eligibility/runs/${encodeURIComponent(runId)}/confirm`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  discardEligibilityRun(
+    driveId: string,
+    roleId: string,
+    runId: string,
+    payload: DiscardEligibilityRunRequest,
+    csrfToken: string,
+  ): Promise<RoleEligibilityWorkspaceView> {
+    return requestJson(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/eligibility/runs/${encodeURIComponent(runId)}/discard`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      csrfToken,
+    );
+  },
+
+  compareRosterRevisions(
+    driveId: string,
+    roleId: string,
+    targetRevNo: number,
+    opts: { baseRevNo?: number; search?: string; page?: number; pageSize?: number } = {},
+  ): Promise<RosterRevisionComparisonView> {
+    const qs = new URLSearchParams();
+    if (opts.baseRevNo) qs.set('base', String(opts.baseRevNo));
+    if (opts.search) qs.set('search', opts.search);
+    if (opts.page) qs.set('page', String(opts.page));
+    if (opts.pageSize) qs.set('pageSize', String(opts.pageSize));
+    const q = qs.toString();
+    return requestJson<RosterRevisionComparisonView>(
+      `/api/drives/${encodeURIComponent(driveId)}/roles/${encodeURIComponent(roleId)}/eligibility/revisions/${targetRevNo}/compare${q ? `?${q}` : ''}`,
+    );
   },
 };

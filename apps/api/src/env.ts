@@ -5,8 +5,10 @@ import {
   AppModeSchema,
   assertSafeAppMode,
   assertSafeDevAuth,
+  DEFAULT_EXCEL_UPLOAD_LIMITS,
   isLoopbackHost,
   NodeEnvSchema,
+  type ExcelUploadLimits,
 } from '@placemd/contracts';
 import { z } from 'zod';
 
@@ -46,6 +48,11 @@ const ApiEnvSchema = z.object({
     (v) => (v === '' ? undefined : v),
     z.string().min(1).optional(),
   ),
+  EXCEL_MAX_FILE_BYTES: z.coerce.number().int().min(1024).max(25 * 1024 * 1024).default(DEFAULT_EXCEL_UPLOAD_LIMITS.maxFileBytes),
+  EXCEL_MAX_ZIP_ENTRIES: z.coerce.number().int().min(5).max(1000).default(DEFAULT_EXCEL_UPLOAD_LIMITS.maxZipEntries),
+  EXCEL_MAX_COMPRESSION_RATIO: z.coerce.number().int().min(2).max(200).default(DEFAULT_EXCEL_UPLOAD_LIMITS.maxCompressionRatio),
+  EXCEL_MAX_UNCOMPRESSED_BYTES: z.coerce.number().int().min(1024 * 1024).max(250 * 1024 * 1024).default(DEFAULT_EXCEL_UPLOAD_LIMITS.maxUncompressedBytes),
+  EXCEL_MAX_DATA_ROWS: z.coerce.number().int().min(1).max(50_000).default(DEFAULT_EXCEL_UPLOAD_LIMITS.maxDataRows),
 });
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -69,6 +76,7 @@ export interface ApiEnv {
   SESSION_TTL_SECONDS: number;
   sessionCsrfSecret: string;
   documentStorageRoot: string;
+  excelUploadLimits: ExcelUploadLimits;
 }
 
 const EPHEMERAL_DEV_CSRF_SECRET = crypto.randomBytes(32).toString('hex');
@@ -133,5 +141,12 @@ export function loadApiEnv(raw: NodeJS.ProcessEnv = process.env): ApiEnv {
     documentStorageRoot: path.resolve(
       parsed.DOCUMENT_STORAGE_ROOT ?? DEFAULT_DOCUMENT_STORAGE_ROOT,
     ),
+    excelUploadLimits: {
+      maxFileBytes: parsed.EXCEL_MAX_FILE_BYTES,
+      maxZipEntries: parsed.EXCEL_MAX_ZIP_ENTRIES,
+      maxCompressionRatio: parsed.EXCEL_MAX_COMPRESSION_RATIO,
+      maxUncompressedBytes: parsed.EXCEL_MAX_UNCOMPRESSED_BYTES,
+      maxDataRows: parsed.EXCEL_MAX_DATA_ROWS,
+    },
   };
 }

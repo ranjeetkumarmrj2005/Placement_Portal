@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import crypto from 'node:crypto';
 import fastifyCookie from '@fastify/cookie';
 import { Controller, Get, Module } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD, NestFactory } from '@nestjs/core';
@@ -137,7 +138,10 @@ describe('Task 4.1 HTTP-level & live PostgreSQL 18 security verification', () =>
 
     app = await NestFactory.create<NestFastifyApplication>(
       TestApiModule,
-      new FastifyAdapter({ trustProxy: false }),
+      new FastifyAdapter({
+        trustProxy: false,
+        genReqId: () => `acc-${crypto.randomUUID()}`,
+      }),
       { logger: false },
     );
     app.setGlobalPrefix('api');
@@ -172,7 +176,10 @@ describe('Task 4.1 HTTP-level & live PostgreSQL 18 security verification', () =>
 
     disabledDevApp = await NestFactory.create<NestFastifyApplication>(
       DisabledDevModule,
-      new FastifyAdapter({ trustProxy: false }),
+      new FastifyAdapter({
+        trustProxy: false,
+        genReqId: () => `acc-${crypto.randomUUID()}`,
+      }),
       { logger: false },
     );
     disabledDevApp.setGlobalPrefix('api');
@@ -480,7 +487,10 @@ describe('Task 4.1 HTTP-level & live PostgreSQL 18 security verification', () =>
     })(SecureCookieModule);
     const secureApp = await NestFactory.create<NestFastifyApplication>(
       SecureCookieModule,
-      new FastifyAdapter({ trustProxy: false }),
+      new FastifyAdapter({
+        trustProxy: false,
+        genReqId: () => `acc-${crypto.randomUUID()}`,
+      }),
       { logger: false },
     );
     secureApp.setGlobalPrefix('api');

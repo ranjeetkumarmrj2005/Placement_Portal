@@ -848,7 +848,7 @@ export interface DriveRoleSummary {
   recruitmentStageSummary: DriveRecruitmentStageSummary;
   canReopenByDeadlineExtension: boolean;
   existingApplicationsCount: number;
-  activeRosterRevisionNo: number;
+  activeRosterRevisionNo: number | null;
   publishedAt: string | null;
   closedAt: string | null;
   closeReason: string | null;

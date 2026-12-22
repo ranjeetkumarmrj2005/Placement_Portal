@@ -127,6 +127,13 @@
       "when": 1797913600000,
       "tag": "0017_drive_doc_and_reopen_triggers",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797918516345,
+      "tag": "0018_sweet_karen_page",
+      "breakpoints": true
     }
   ]
 }

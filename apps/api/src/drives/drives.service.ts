@@ -157,6 +157,7 @@ function mapRoleSummary(
   nowMs: number,
   confidentialVisible: boolean,
   existingApplicationsCount: number,
+  hideRosterRevision = false,
 ): DriveRoleSummary {
   const cutoffIso = role.cutoffAt ? role.cutoffAt.toISOString() : null;
   const statuses = deriveRoleStatuses({
@@ -219,7 +220,7 @@ function mapRoleSummary(
     recruitmentStageSummary: statuses.recruitmentStageSummary,
     canReopenByDeadlineExtension: statuses.canReopenByDeadlineExtension,
     existingApplicationsCount,
-    activeRosterRevisionNo: role.activeRosterRevisionNo,
+    activeRosterRevisionNo: hideRosterRevision ? null : role.activeRosterRevisionNo,
     publishedAt: role.publishedAt ? role.publishedAt.toISOString() : null,
     closedAt: role.closedAt ? role.closedAt.toISOString() : null,
     closeReason: role.closeReason,
@@ -1714,6 +1715,7 @@ export class DrivesService {
         nowMs,
         confidentialContactsVisible,
         peerDataHiddenForSelfConflict ? 0 : (appCountByRole.get(r.id) ?? 0),
+        peerDataHiddenForSelfConflict,
       ),
     );
     const recruitmentStageSummary = deriveDriveRecruitmentStageSummary({
