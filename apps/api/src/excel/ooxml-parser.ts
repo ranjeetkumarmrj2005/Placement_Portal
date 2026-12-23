@@ -163,11 +163,12 @@ function parseSheetRows(
   maxColumns: number,
 ): ParsedWorksheetRow[] {
   const rows: ParsedWorksheetRow[] = [];
-  const rowRe = /<(?:[A-Za-z0-9_]+:)?row\s([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?row>/g;
+  const rowRe = /<(?:[A-Za-z0-9_]+:)?row\s([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?row>)/g;
   let rm: RegExpExecArray | null;
   while ((rm = rowRe.exec(xml)) !== null) {
     const rowAttrs = rm[1] ?? '';
-    const rowInner = rm[2] ?? '';
+    const rowInner = rm[2];
+    if (rowInner === undefined) continue;
     const rowNum = Number.parseInt(attr(rowAttrs, 'r') ?? String(rows.length + 1), 10);
     if (!Number.isInteger(rowNum) || rowNum < 1) continue;
 
@@ -238,6 +239,14 @@ function parseSheetRows(
           throw new ExcelSecurityError(
             'EXCEL_COLUMN_LIMIT_EXCEEDED',
             `Worksheet row ${rowNum} contains populated data in column ${colIndex + 1}, exceeding the supported limit of ${maxColumns} columns. Remove extra columns and upload again.`,
+            422,
+          );
+        }
+        // A01 / A14: Never let duplicate cell references inside the same row overwrite earlier values.
+        if (cells.has(colIndex)) {
+          throw new ExcelSecurityError(
+            'EXCEL_DUPLICATE_CELL_REFERENCE',
+            `Worksheet row ${rowNum} contains duplicate populated cells in column ${colIndex + 1}.`,
             422,
           );
         }
@@ -324,19 +333,42 @@ async function extractSafeWorkbookSheet(
   const sharedStrings = sharedXml ? parseSharedStrings(sharedXml) : [];
 
   const meta: Record<string, string> = {};
-  const metaSheet = sheets.find(
+  const metaSheets = sheets.filter(
     (s) => s.name.trim().toUpperCase() === opts.metaSheetName,
   );
+  if (metaSheets.length > 1) {
+    throw new ExcelSecurityError(
+      'EXCEL_DUPLICATE_META_SHEET',
+      `Workbook contains multiple ${opts.metaSheetName} worksheets. Keep only one metadata worksheet and upload again.`,
+      422,
+    );
+  }
+  const metaSheet = metaSheets[0];
   if (metaSheet) {
     const metaBuf = entries.get(metaSheet.targetPath);
     if (metaBuf) {
+      const seenMetaKeys = new Set<string>();
       const mRows = parseSheetRows(metaBuf.toString('utf8'), sharedStrings, 100, 16);
       for (const mr of mRows) {
         const kCell = mr.cells.get(0);
         const vCell = mr.cells.get(1);
-        if (!kCell || kCell.isFormula) continue;
+        if (!kCell) continue;
+        if (kCell.isFormula) {
+          throw new ExcelSecurityError(
+            'EXCEL_META_FORMULA_FORBIDDEN',
+            `Metadata key in ${opts.metaSheetName} row ${mr.excelRowNumber} contains a formula, which is not permitted.`,
+            422,
+          );
+        }
         const k = kCell.rawValue.trim().toLowerCase();
         if (!k || k === 'key' || k === 'field') continue;
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+          throw new ExcelSecurityError(
+            'EXCEL_INVALID_META_KEY',
+            `Metadata field "${k}" in ${opts.metaSheetName} is not permitted.`,
+            422,
+          );
+        }
         if (vCell?.isFormula) {
           throw new ExcelSecurityError(
             'EXCEL_META_FORMULA_FORBIDDEN',
@@ -344,6 +376,14 @@ async function extractSafeWorkbookSheet(
             422,
           );
         }
+        if (seenMetaKeys.has(k)) {
+          throw new ExcelSecurityError(
+            'EXCEL_DUPLICATE_META_KEY',
+            `Duplicate metadata field "${k}" in ${opts.metaSheetName} (row ${mr.excelRowNumber}). Remove duplicate metadata rows and upload again.`,
+            422,
+          );
+        }
+        seenMetaKeys.add(k);
         meta[k] = (vCell?.rawValue ?? '').trim();
       }
     }

@@ -93,6 +93,58 @@ function normalizeRollValue(raw: string): string {
   return raw.trim().toUpperCase();
 }
 
+function parseExplicitPreparedAt(raw: string | null | undefined): Date | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new AccessError(
+      HttpStatus.UNPROCESSABLE_ENTITY,
+      'INVALID_PREPARED_AT_UTC',
+      `Invalid prepared_at_utc timestamp "${trimmed}". Supply a valid ISO-8601 UTC datetime or leave it blank.`,
+    );
+  }
+  return parsed;
+}
+
+/**
+ * Shared hold-revalidation rule used identically in both stageImport preview and
+ * confirmRun transactional finalization (A03).
+ * A server-defaulted clock_timestamp() MUST NEVER clear an unresolved review hold.
+ */
+function canClearMemberHoldWithProvenance(params: {
+  hasExplicitPreparedAt: boolean;
+  asOf: Date;
+  academicRegisterRev: number | null;
+  liveRegisterRevision: number;
+  liveLastSyncedAt: Date | null;
+  liveLatestOfferMs: number | null;
+  liveOpenCorrectionCount: number;
+}): boolean {
+  if (!params.hasExplicitPreparedAt) return false;
+  if (params.liveOpenCorrectionCount > 0) return false;
+  if (
+    params.liveLastSyncedAt &&
+    params.asOf.getTime() <= params.liveLastSyncedAt.getTime()
+  ) {
+    return false;
+  }
+  if (
+    params.liveLatestOfferMs !== null &&
+    params.asOf.getTime() <= params.liveLatestOfferMs
+  ) {
+    return false;
+  }
+  if (
+    params.liveRegisterRevision > 0 &&
+    (params.academicRegisterRev === null ||
+      params.academicRegisterRev < params.liveRegisterRevision)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function diffBucketFor(
   outcome: EligibilityValidationOutcome,
   verdict: HandoffVerdict,
@@ -958,12 +1010,11 @@ export class EligibilityService {
         }
 
         const now = await this.getDbClock(tx);
-        let asOf = now;
-        const asOfCandidate = meta.preparedAtUtc || wbMeta.prepared_at_utc;
-        if (asOfCandidate) {
-          const d = new Date(asOfCandidate);
-          if (!Number.isNaN(d.getTime())) asOf = d;
-        }
+        const explicitAsOf = parseExplicitPreparedAt(
+          meta.preparedAtUtc || wbMeta.prepared_at_utc,
+        );
+        const hasExplicitPreparedAt = explicitAsOf !== null;
+        const asOf = explicitAsOf ?? now;
         const effectiveSourceRev =
           meta.sourceRevision || wbMeta.source_revision || 'MANUAL-REV';
         const effectiveAcademicRev =
@@ -1575,9 +1626,12 @@ export class EligibilityService {
         const projectedApprovedCount = sortedApprovedRolls.length;
 
         // A03: Per-member freshness & pre-existing hold checks (sync, offer, open corrections)
+        // using the exact same clearance rule as confirmRun. Server-defaulted timestamps NEVER prove freshness.
         let staleAgainstMemberSyncCount = 0;
         let staleAgainstOfferCount = 0;
+        let missingTimestampOnSyncedOrOfferCount = 0;
         let unresolvedHoldPreservedCount = 0;
+        let unresolvedHoldClearableCount = 0;
         let openCorrMemberCount = 0;
         for (const e of stagedEntries) {
           if (!e.seasonMembershipId || e.validationOutcome !== 'MATCHED_ELIGIBLE') continue;
@@ -1585,19 +1639,35 @@ export class EligibilityService {
           const off = offerStatsByMember.get(e.seasonMembershipId);
           const openCorrs = openCorrCountByMember.get(e.seasonMembershipId) ?? 0;
           const prevEntry = existingEntryByMemberId.get(e.seasonMembershipId);
-          if (mem?.lastSyncedAt && asOf.getTime() < mem.lastSyncedAt.getTime()) {
-            staleAgainstMemberSyncCount += 1;
-          }
-          if (off && asOf.getTime() < off.latestMs) {
-            staleAgainstOfferCount += 1;
+          if (hasExplicitPreparedAt) {
+            if (mem?.lastSyncedAt && asOf.getTime() < mem.lastSyncedAt.getTime()) {
+              staleAgainstMemberSyncCount += 1;
+            }
+            if (off && asOf.getTime() < off.latestMs) {
+              staleAgainstOfferCount += 1;
+            }
+          } else if (mem?.lastSyncedAt || off) {
+            missingTimestampOnSyncedOrOfferCount += 1;
           }
           if (openCorrs > 0) openCorrMemberCount += 1;
-          if (prevEntry?.staleSyncPending) unresolvedHoldPreservedCount += 1;
+          if (prevEntry?.staleSyncPending) {
+            const clearable = canClearMemberHoldWithProvenance({
+              hasExplicitPreparedAt,
+              asOf,
+              academicRegisterRev: effectiveAcademicRev,
+              liveRegisterRevision: mem?.registerRevision ?? 0,
+              liveLastSyncedAt: mem?.lastSyncedAt ?? null,
+              liveLatestOfferMs: off?.latestMs ?? null,
+              liveOpenCorrectionCount: openCorrs,
+            });
+            if (clearable) unresolvedHoldClearableCount += 1;
+            else unresolvedHoldPreservedCount += 1;
+          }
         }
 
-        // Stale-source warnings
+        // Stale-source warnings (100% aligned with confirmRun hold-clearance decisions)
         const staleReasons: string[] = [];
-        if (latestRev && asOf.getTime() < latestRev.sourcePreparedAt.getTime()) {
+        if (hasExplicitPreparedAt && latestRev && asOf.getTime() < latestRev.sourcePreparedAt.getTime()) {
           staleReasons.push(
             `Uploaded preparation timestamp (${asOf.toISOString()}) is older than active Roster Revision v${latestRev.revisionNo} (${latestRev.sourcePreparedAt.toISOString()}).`,
           );
@@ -1613,6 +1683,11 @@ export class EligibilityService {
             );
           }
         }
+        if (missingTimestampOnSyncedOrOfferCount > 0) {
+          staleReasons.push(
+            `No external preparation timestamp (preparedAtUtc) was provided for ${missingTimestampOnSyncedOrOfferCount} matched ${missingTimestampOnSyncedOrOfferCount === 1 ? 'student' : 'students'} with existing verified academic or offer records; server upload time cannot prove freshness.`,
+          );
+        }
         if (staleAgainstMemberSyncCount > 0) {
           staleReasons.push(
             `${staleAgainstMemberSyncCount} matched ${staleAgainstMemberSyncCount === 1 ? 'student has' : 'students have'} a newer verified academic update than this file's preparation timestamp.`,
@@ -1625,7 +1700,12 @@ export class EligibilityService {
         }
         if (unresolvedHoldPreservedCount > 0) {
           staleReasons.push(
-            `${unresolvedHoldPreservedCount} matched ${unresolvedHoldPreservedCount === 1 ? 'student carries' : 'students carry'} an unresolved review hold that will stay active unless fresh verified provenance clears it.`,
+            `${unresolvedHoldPreservedCount} matched ${unresolvedHoldPreservedCount === 1 ? 'student carries' : 'students carry'} an unresolved review hold that will stay active after approval because this upload lacks fresh verified provenance.`,
+          );
+        }
+        if (unresolvedHoldClearableCount > 0) {
+          staleReasons.push(
+            `${unresolvedHoldClearableCount} matched ${unresolvedHoldClearableCount === 1 ? 'student carries' : 'students carry'} an unresolved review hold that will be cleared and audited by this revalidated upload.`,
           );
         }
         if (openCorrMemberCount > 0) {
@@ -1651,7 +1731,8 @@ export class EligibilityService {
           explicitNeedsReviewCount === 0 &&
           explicitIneligibleCount === 0 &&
           addedCount === 0 &&
-          unresolvedHoldPreservedCount === 0;
+          unresolvedHoldPreservedCount === 0 &&
+          unresolvedHoldClearableCount === 0;
 
         const status: HandoffRunStatus =
           blockingErrorCount > 0
@@ -1685,6 +1766,7 @@ export class EligibilityService {
             academicRegisterRev: effectiveAcademicRev,
             policyRevision: effectivePolicyRev,
             asOf,
+            hasExplicitPreparedAt,
             fileSha256,
             payloadSha256,
             status,
@@ -1780,6 +1862,7 @@ export class EligibilityService {
             omitted_flagged_count: omittedFlaggedCount,
             blocking_error_count: blockingErrorCount,
             stale_warning: staleWarning,
+            has_explicit_prepared_at: hasExplicitPreparedAt,
             affected_count: affectedMemberUserIds.size,
           },
           requestId,
@@ -2572,24 +2655,21 @@ export class EligibilityService {
             .set({ isFinalized: true })
             .where(eq(rosterRevisions.id, newRev!.id));
 
-          // A03: NEVER silently wipe unresolved review holds unless verified freshness evidence
+          // A03: NEVER silently wipe unresolved review holds unless explicit verified freshness evidence
           // proves the uploaded source reflects the newer academic/offer/correction state.
           const canClearMemberHold = (memberId: string): boolean => {
             const liveProf = liveProfByMember.get(memberId);
             const liveOff = liveOffersByMember.get(memberId);
             const liveOpenCorrs = liveOpenCorrByMember.get(memberId) ?? 0;
-            if (liveOpenCorrs > 0) return false;
-            if (liveProf?.lastSyncedAt && run.asOf.getTime() <= liveProf.lastSyncedAt.getTime()) {
-              return false;
-            }
-            if (liveOff && run.asOf.getTime() <= liveOff.latestMs) {
-              return false;
-            }
-            const liveRegRev = liveProf?.registerRevision ?? 0;
-            if (liveRegRev > 0 && (run.academicRegisterRev === null || run.academicRegisterRev < liveRegRev)) {
-              return false;
-            }
-            return true;
+            return canClearMemberHoldWithProvenance({
+              hasExplicitPreparedAt: run.hasExplicitPreparedAt,
+              asOf: run.asOf,
+              academicRegisterRev: run.academicRegisterRev,
+              liveRegisterRevision: liveProf?.registerRevision ?? 0,
+              liveLastSyncedAt: liveProf?.lastSyncedAt ?? null,
+              liveLatestOfferMs: liveOff?.latestMs ?? null,
+              liveOpenCorrectionCount: liveOpenCorrs,
+            });
           };
 
           const upsertStatus = async (
@@ -2680,7 +2760,9 @@ export class EligibilityService {
                   action: 'HOLD_PRESERVED_UNVERIFIED_SOURCE',
                   actorUserId: auth.userId,
                   actingRoleContext: auth.activeRoleContext,
-                  reason: `Unresolved review hold preserved during ${run.handoffRunCode}: uploaded source lacked verified provenance newer than current academic/offer state.`,
+                  reason: run.hasExplicitPreparedAt
+                    ? `Unresolved review hold preserved during ${run.handoffRunCode}: uploaded source lacked verified provenance newer than current academic/offer state.`
+                    : `Unresolved review hold preserved during ${run.handoffRunCode}: no explicit preparation timestamp was provided (server upload time cannot verify freshness).`,
                   sourceRevision: run.sourceRevision,
                   createdAt: now,
                 });

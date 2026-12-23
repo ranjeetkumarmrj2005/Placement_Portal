@@ -1,0 +1,1 @@
+ALTER TABLE "app"."eligibility_handoff_runs" ADD COLUMN "has_explicit_prepared_at" boolean DEFAULT false NOT NULL;

@@ -44,6 +44,7 @@ export const eligibilityHandoffRuns = appSchema.table(
     academicRegisterRev: integer('academic_register_rev'),
     policyRevision: text('policy_revision'),
     asOf: tzTimestamp('as_of').notNull(),
+    hasExplicitPreparedAt: boolean('has_explicit_prepared_at').notNull().default(false),
     fileSha256: text('file_sha256'),
     payloadSha256: text('payload_sha256').notNull(),
     status: handoffRunStatusEnum('status').notNull().default('STAGED_PREVIEW'),

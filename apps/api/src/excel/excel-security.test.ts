@@ -473,5 +473,292 @@ describe('Excel security pre-flight, OOXML formula detection & template round-tr
         parseEligibilityWorkbookDirect(buf, { ...DEFAULT_EXCEL_UPLOAD_LIMITS, maxColumns: 128 }),
       ).rejects.toMatchObject({ code: 'EXCEL_COLUMN_LIMIT_EXCEEDED' });
     }
+
+    // Boundary width check: col 256 (IV) succeeds, col 257 (IW) fails closed.
+    const col256Ref = colLetters(255);
+    const buf256 = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="${col256Ref}1" t="inlineStr"><is><t>Verdict</t></is></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO009</t></is></c><c r="${col256Ref}2" t="inlineStr"><is><t>INELIGIBLE</t></is></c></row>`,
+        ),
+      ),
+    );
+    const parsed256 = await parseEligibilityWorkbookDirect(buf256, DEFAULT_EXCEL_UPLOAD_LIMITS);
+    expect(parsed256.columnMap.verdict).toBe(255);
+    expect(parsed256.dataRows[0]!.cells.get(255)?.rawValue).toBe('INELIGIBLE');
+
+    const col257Ref = colLetters(256);
+    const buf257 = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="${col257Ref}1" t="inlineStr"><is><t>Verdict</t></is></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO009</t></is></c><c r="${col257Ref}2" t="inlineStr"><is><t>INELIGIBLE</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(
+      parseEligibilityWorkbookDirect(buf257, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_COLUMN_LIMIT_EXCEEDED' });
+
+    // Self-closing empty row before header must not swallow or mislabel the following header/data rows.
+    const selfClosingBuf = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1" ht="15"/>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B2" t="inlineStr"><is><t>Verdict</t></is></c></row>` +
+            `<row r="3"><c r="A3" t="inlineStr"><is><t>26DEMO009</t></is></c><c r="B3" t="inlineStr"><is><t>INELIGIBLE</t></is></c></row>`,
+        ),
+      ),
+    );
+    const selfClosingParsed = await parseEligibilityWorkbookDirect(
+      selfClosingBuf,
+      DEFAULT_EXCEL_UPLOAD_LIMITS,
+    );
+    expect(selfClosingParsed.headerRowNumber).toBe(2);
+    expect(selfClosingParsed.dataRows).toHaveLength(1);
+    expect(selfClosingParsed.dataRows[0]!.excelRowNumber).toBe(3);
+    expect(selfClosingParsed.dataRows[0]!.cells.get(1)?.rawValue).toBe('INELIGIBLE');
+  });
+
+  it('rejects duplicate cell refs, numeric/identical dup headers, unheadered cols, and register-sync header hazards (A01, A14)', async () => {
+    const { parseAcademicRegisterWorkbookDirect } = await import('./ooxml-parser.js');
+
+    // Identical duplicate headers
+    for (const [h1, h2, h3] of [
+      ['Verdict', 'Verdict', 'Roll Number'],
+      ['Roll Number', 'Roll Number', 'Verdict'],
+    ]) {
+      const buf = buildMinimalZip(
+        minimalOoxmlFiles(
+          sheetWithRows(
+            `<row r="1"><c r="A1" t="inlineStr"><is><t>${h1}</t></is></c><c r="B1" t="inlineStr"><is><t>${h2}</t></is></c><c r="C1" t="inlineStr"><is><t>${h3}</t></is></c></row>` +
+              `<row r="2"><c r="A2" t="inlineStr"><is><t>INELIGIBLE</t></is></c><c r="B2" t="inlineStr"><is><t>ELIGIBLE</t></is></c><c r="C2" t="inlineStr"><is><t>26DEMO001</t></is></c></row>`,
+          ),
+        ),
+      );
+      await expect(
+        parseEligibilityWorkbookDirect(buf, DEFAULT_EXCEL_UPLOAD_LIMITS),
+      ).rejects.toMatchObject({ code: 'EXCEL_DUPLICATE_HEADER' });
+    }
+
+    // Numeric header cell
+    const numHdr = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="n"><v>123</v></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>INELIGIBLE</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(
+      parseEligibilityWorkbookDirect(numHdr, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_INVALID_HEADER_TYPE' });
+
+    // Unheadered populated data column in both parsers
+    const unheadered = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Verdict</t></is></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>ELIGIBLE</t></is></c><c r="C2" t="inlineStr"><is><t>INELIGIBLE</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(
+      parseEligibilityWorkbookDirect(unheadered, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_UNHEADERED_COLUMN' });
+
+    const rsUnheadered = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Active Backlog</t></is></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>No</t></is></c><c r="C2" t="inlineStr"><is><t>Yes</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(
+      parseAcademicRegisterWorkbookDirect(rsUnheadered, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_UNHEADERED_COLUMN' });
+
+    // Register Sync alias collision (Prior B.Tech CGPA vs UG CGPA) & formula/numeric header
+    const rsAliasDup = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Prior B.Tech CGPA</t></is></c><c r="C1" t="inlineStr"><is><t>UG CGPA</t></is></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>8.10</t></is></c><c r="C2" t="inlineStr"><is><t>9.20</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(
+      parseAcademicRegisterWorkbookDirect(rsAliasDup, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_DUPLICATE_HEADER' });
+
+    const rsFormulaHdr = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="str"><f>"Active Backlog"</f><v>Active Backlog</v></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>Yes</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(
+      parseAcademicRegisterWorkbookDirect(rsFormulaHdr, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_HEADER_FORMULA_FORBIDDEN' });
+
+    const rsNumHdr = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="n"><v>42</v></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>Yes</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(
+      parseAcademicRegisterWorkbookDirect(rsNumHdr, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_INVALID_HEADER_TYPE' });
+
+    // Duplicate <c r="B2"> cell inside the same row must NOT silently overwrite INELIGIBLE -> ELIGIBLE
+    // (Layer 2 read-excel-file rejects out-of-place/duplicate cell refs in the data sheet before row mapping.)
+    const dupCellRef = buildMinimalZip(
+      minimalOoxmlFiles(
+        sheetWithRows(
+          `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Verdict</t></is></c></row>` +
+            `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO009</t></is></c><c r="B2" t="inlineStr"><is><t>INELIGIBLE</t></is></c><c r="B2" t="inlineStr"><is><t>ELIGIBLE</t></is></c></row>`,
+        ),
+      ),
+    );
+    await expect(
+      parseEligibilityWorkbookDirect(dupCellRef, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'INVALID_FILE_FORMAT' });
+  });
+
+  it('rejects duplicate _HANDOFF_META sheets, duplicate/conflicting import_mode keys, and formula metadata keys (A15)', async () => {
+    const buildMetaZip = (
+      metaRowsXml: string,
+      opts?: { secondMetaSheet?: boolean },
+    ): Buffer => {
+      const files: ZipFileSpec[] = [
+        {
+          name: '[Content_Types].xml',
+          content: Buffer.from(
+            `<?xml version="1.0" encoding="UTF-8"?>` +
+              `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+              `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+              `<Default Extension="xml" ContentType="application/xml"/>` +
+              `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
+              `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+              `<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
+              (opts?.secondMetaSheet
+                ? `<Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+                : '') +
+              `</Types>`,
+          ),
+        },
+        {
+          name: '_rels/.rels',
+          content: Buffer.from(
+            `<?xml version="1.0" encoding="UTF-8"?>` +
+              `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+              `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
+              `</Relationships>`,
+          ),
+        },
+        {
+          name: 'xl/workbook.xml',
+          content: Buffer.from(
+            `<?xml version="1.0" encoding="UTF-8"?>` +
+              `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+              `<sheets><sheet name="ELIGIBLE_ROSTER" sheetId="1" r:id="rId1"/><sheet name="_HANDOFF_META" sheetId="2" r:id="rId2"/>` +
+              (opts?.secondMetaSheet
+                ? `<sheet name="_handoff_meta" sheetId="3" r:id="rId3"/>`
+                : '') +
+              `</sheets></workbook>`,
+          ),
+        },
+        {
+          name: 'xl/_rels/workbook.xml.rels',
+          content: Buffer.from(
+            `<?xml version="1.0" encoding="UTF-8"?>` +
+              `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+              `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
+              `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>` +
+              (opts?.secondMetaSheet
+                ? `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>`
+                : '') +
+              `</Relationships>`,
+          ),
+        },
+        {
+          name: 'xl/worksheets/sheet1.xml',
+          content: Buffer.from(
+            sheetWithRows(
+              `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Verdict</t></is></c></row>` +
+                `<row r="2"><c r="A2" t="inlineStr"><is><t>26DEMO001</t></is></c><c r="B2" t="inlineStr"><is><t>ELIGIBLE</t></is></c></row>`,
+            ),
+          ),
+        },
+        { name: 'xl/worksheets/sheet2.xml', content: Buffer.from(sheetWithRows(metaRowsXml)) },
+      ];
+      if (opts?.secondMetaSheet) {
+        files.push({
+          name: 'xl/worksheets/sheet3.xml',
+          content: Buffer.from(
+            sheetWithRows(
+              `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+                `<row r="2"><c r="A2" t="inlineStr"><is><t>import_mode</t></is></c><c r="B2" t="inlineStr"><is><t>FULL_REPLACEMENT</t></is></c></row>`,
+            ),
+          ),
+        });
+      }
+      return buildMinimalZip(files);
+    };
+
+    // Conflicting duplicate import_mode rows (INCREMENTAL then FULL_REPLACEMENT)
+    const dupModeConflict = buildMetaZip(
+      `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>import_mode</t></is></c><c r="B2" t="inlineStr"><is><t>INCREMENTAL</t></is></c></row>` +
+        `<row r="3"><c r="A3" t="inlineStr"><is><t>IMPORT_MODE</t></is></c><c r="B3" t="inlineStr"><is><t>FULL_REPLACEMENT</t></is></c></row>`,
+    );
+    await expect(
+      parseEligibilityWorkbookDirect(dupModeConflict, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_DUPLICATE_META_KEY' });
+
+    // Duplicate import_mode row with blank second value (must NOT silently clear INCREMENTAL!)
+    const dupModeBlank = buildMetaZip(
+      `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>import_mode</t></is></c><c r="B2" t="inlineStr"><is><t>INCREMENTAL</t></is></c></row>` +
+        `<row r="3"><c r="A3" t="inlineStr"><is><t>import_mode</t></is></c><c r="B3" t="inlineStr"><is><t></t></is></c></row>`,
+    );
+    await expect(
+      parseEligibilityWorkbookDirect(dupModeBlank, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_DUPLICATE_META_KEY' });
+
+    // Formula key inside _HANDOFF_META (must NOT silently skip import_mode=INCREMENTAL!)
+    const formulaKey = buildMetaZip(
+      `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="str"><f>"import_mode"</f><v>import_mode</v></c><c r="B2" t="inlineStr"><is><t>INCREMENTAL</t></is></c></row>`,
+    );
+    await expect(
+      parseEligibilityWorkbookDirect(formulaKey, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_META_FORMULA_FORBIDDEN' });
+
+    // Duplicate _HANDOFF_META worksheets (case-insensitive)
+    const dupMetaSheet = buildMetaZip(
+      `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>import_mode</t></is></c><c r="B2" t="inlineStr"><is><t>INCREMENTAL</t></is></c></row>`,
+      { secondMetaSheet: true },
+    );
+    await expect(
+      parseEligibilityWorkbookDirect(dupMetaSheet, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_DUPLICATE_META_SHEET' });
+
+    // Duplicate <c r="B2"> cell inside _HANDOFF_META (where readSheet is not run) hits raw XML guard directly
+    const dupMetaCellRef = buildMetaZip(
+      `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>import_mode</t></is></c><c r="B2" t="inlineStr"><is><t>INCREMENTAL</t></is></c><c r="B2" t="inlineStr"><is><t>FULL_REPLACEMENT</t></is></c></row>`,
+    );
+    await expect(
+      parseEligibilityWorkbookDirect(dupMetaCellRef, DEFAULT_EXCEL_UPLOAD_LIMITS),
+    ).rejects.toMatchObject({ code: 'EXCEL_DUPLICATE_CELL_REFERENCE' });
   });
 });

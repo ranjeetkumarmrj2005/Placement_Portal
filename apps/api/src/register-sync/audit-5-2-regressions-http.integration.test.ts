@@ -842,4 +842,572 @@ describe('Task 5.2 Independent Audit Regression Suite (A01–A16)', () => {
     // Suppress unused imports
     void [registerSyncBatches, eligibilityHandoffEntries];
   }, 30_000);
+
+  it('A01, A14 & A15 (HTTP edge guards): blocks duplicate XML cells, ambiguous metadata, and both mode mismatches without creating runs or jobs', async () => {
+    const coord = await loginAs('USR-AU52-C1', 'COORDINATOR');
+
+    const countRows = async () => {
+      const runCnt = await migDb.db.execute<{ cnt: string }>(
+        sql`SELECT count(*)::text AS cnt FROM "app"."eligibility_handoff_runs" WHERE "drive_role_id" = ${roleId}`,
+      );
+      const jobCnt = await migDb.db.execute<{ cnt: string }>(
+        sql`SELECT count(*)::text AS cnt FROM "pgboss"."job"`,
+      );
+      return { runs: Number(runCnt.rows[0]?.cnt ?? 0), jobs: Number(jobCnt.rows[0]?.cnt ?? 0) };
+    };
+    const before = await countRows();
+
+    // Duplicate <c r="B2"> cell inside a single data row (INELIGIBLE followed by ELIGIBLE)
+    // fails closed in Layer 2 structural verification (INVALID_FILE_FORMAT, 422).
+    const dupCellBuf = buildSparseXlsx([
+      ['Roll Number', 'Verdict'],
+      [
+        { col: 0, v: members.AU01!.roll },
+        { col: 1, v: 'INELIGIBLE' },
+        { col: 1, v: 'ELIGIBLE' },
+      ],
+    ]);
+    const dupCellRes = await stageElig(
+      coord,
+      roleId,
+      { originalFilename: 'dup-cell.xlsx', sourceRevision: 'AU-DUP-CELL' },
+      dupCellBuf,
+    );
+    expect(dupCellRes.statusCode).toBe(422);
+    expect(dupCellRes.json<{ code: string }>().code).toBe('INVALID_FILE_FORMAT');
+
+    // Duplicate conflicting import_mode rows inside _HANDOFF_META
+    const buildMetaRawXlsx = (metaSheetXml: string, secondMetaSheet = false): Buffer => {
+      const mainSheet =
+        `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>Eligibility Verdict</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>${xmlEsc(members.AU01!.roll)}</t></is></c><c r="B2" t="inlineStr"><is><t>ELIGIBLE</t></is></c></row>` +
+        `</sheetData></worksheet>`;
+      const files: Array<{ name: string; content: Buffer }> = [
+        {
+          name: '[Content_Types].xml',
+          content: Buffer.from(
+            `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>${secondMetaSheet ? '<Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' : ''}</Types>`,
+          ),
+        },
+        {
+          name: '_rels/.rels',
+          content: Buffer.from(
+            `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+          ),
+        },
+        {
+          name: 'xl/workbook.xml',
+          content: Buffer.from(
+            `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="ELIGIBLE_ROSTER" sheetId="1" r:id="rId1"/><sheet name="_HANDOFF_META" sheetId="2" r:id="rId2"/>${secondMetaSheet ? '<sheet name="_handoff_meta" sheetId="3" r:id="rId3"/>' : ''}</sheets></workbook>`,
+          ),
+        },
+        {
+          name: 'xl/_rels/workbook.xml.rels',
+          content: Buffer.from(
+            `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>${secondMetaSheet ? '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>' : ''}</Relationships>`,
+          ),
+        },
+        { name: 'xl/worksheets/sheet1.xml', content: Buffer.from(mainSheet) },
+        { name: 'xl/worksheets/sheet2.xml', content: Buffer.from(metaSheetXml) },
+      ];
+      if (secondMetaSheet) {
+        files.push({ name: 'xl/worksheets/sheet3.xml', content: Buffer.from(metaSheetXml) });
+      }
+      const localParts: Buffer[] = [];
+      const centralParts: Buffer[] = [];
+      let offset = 0;
+      for (const f of files) {
+        const nameBuf = Buffer.from(f.name, 'utf8');
+        const comp = zlib.deflateRawSync(f.content);
+        const crc = crc32(f.content);
+        const lfh = Buffer.alloc(30);
+        lfh.writeUInt32LE(0x04034b50, 0);
+        lfh.writeUInt16LE(20, 4);
+        lfh.writeUInt16LE(8, 8);
+        lfh.writeUInt32LE(crc, 14);
+        lfh.writeUInt32LE(comp.length, 18);
+        lfh.writeUInt32LE(f.content.length, 22);
+        lfh.writeUInt16LE(nameBuf.length, 26);
+        localParts.push(lfh, nameBuf, comp);
+        const cdh = Buffer.alloc(46);
+        cdh.writeUInt32LE(0x02014b50, 0);
+        cdh.writeUInt16LE(20, 4);
+        cdh.writeUInt16LE(20, 6);
+        cdh.writeUInt16LE(8, 10);
+        cdh.writeUInt32LE(crc, 16);
+        cdh.writeUInt32LE(comp.length, 20);
+        cdh.writeUInt32LE(f.content.length, 24);
+        cdh.writeUInt16LE(nameBuf.length, 28);
+        cdh.writeUInt32LE(offset, 42);
+        centralParts.push(cdh, nameBuf);
+        offset += lfh.length + nameBuf.length + comp.length;
+      }
+      const centralBuf = Buffer.concat(centralParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(files.length, 8);
+      eocd.writeUInt16LE(files.length, 10);
+      eocd.writeUInt32LE(centralBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([...localParts, centralBuf, eocd]);
+    };
+
+    const dupMetaKeyBuf = buildMetaRawXlsx(
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>import_mode</t></is></c><c r="B2" t="inlineStr"><is><t>INCREMENTAL</t></is></c></row>` +
+        `<row r="3"><c r="A3" t="inlineStr"><is><t>import_mode</t></is></c><c r="B3" t="inlineStr"><is><t>FULL_REPLACEMENT</t></is></c></row>` +
+        `</sheetData></worksheet>`,
+    );
+    const dupMetaKeyRes = await stageElig(
+      coord,
+      roleId,
+      { originalFilename: 'dup-meta-key.xlsx', sourceRevision: 'AU-DUP-MKEY' },
+      dupMetaKeyBuf,
+    );
+    expect(dupMetaKeyRes.statusCode).toBe(422);
+    expect(dupMetaKeyRes.json<{ code: string }>().code).toBe('EXCEL_DUPLICATE_META_KEY');
+
+    const formulaMetaKeyBuf = buildMetaRawXlsx(
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="str"><f>"import_mode"</f><v>import_mode</v></c><c r="B2" t="inlineStr"><is><t>INCREMENTAL</t></is></c></row>` +
+        `</sheetData></worksheet>`,
+    );
+    const formulaMetaKeyRes = await stageElig(
+      coord,
+      roleId,
+      { originalFilename: 'formula-meta-key.xlsx', sourceRevision: 'AU-FMETA' },
+      formulaMetaKeyBuf,
+    );
+    expect(formulaMetaKeyRes.statusCode).toBe(422);
+    expect(formulaMetaKeyRes.json<{ code: string }>().code).toBe('EXCEL_META_FORMULA_FORBIDDEN');
+
+    const dupMetaSheetBuf = buildMetaRawXlsx(
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>import_mode</t></is></c><c r="B2" t="inlineStr"><is><t>INCREMENTAL</t></is></c></row>` +
+        `</sheetData></worksheet>`,
+      true,
+    );
+    const dupMetaSheetRes = await stageElig(
+      coord,
+      roleId,
+      { originalFilename: 'dup-meta-sheet.xlsx', sourceRevision: 'AU-DUP-MSHEET' },
+      dupMetaSheetBuf,
+    );
+    expect(dupMetaSheetRes.statusCode).toBe(422);
+    expect(dupMetaSheetRes.json<{ code: string }>().code).toBe('EXCEL_DUPLICATE_META_SHEET');
+
+    // Duplicate <c r="B2"> cell inside _HANDOFF_META triggers raw XML duplicate-cell guard directly (422)
+    const dupMetaCellBuf = buildMetaRawXlsx(
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>import_mode</t></is></c><c r="B2" t="inlineStr"><is><t>INCREMENTAL</t></is></c><c r="B2" t="inlineStr"><is><t>FULL_REPLACEMENT</t></is></c></row>` +
+        `</sheetData></worksheet>`,
+    );
+    const dupMetaCellRes = await stageElig(
+      coord,
+      roleId,
+      { originalFilename: 'dup-meta-cell.xlsx', sourceRevision: 'AU-DUP-MCELL' },
+      dupMetaCellBuf,
+    );
+    expect(dupMetaCellRes.statusCode).toBe(422);
+    expect(dupMetaCellRes.json<{ code: string }>().code).toBe('EXCEL_DUPLICATE_CELL_REFERENCE');
+
+    // Reverse mode disagreement: workbook FULL_REPLACEMENT vs request INCREMENTAL -> 409
+    const wbFullBuf = buildSparseXlsx(
+      [
+        ['Roll Number', 'Eligibility Verdict'],
+        [members.AU01!.roll, 'ELIGIBLE'],
+      ],
+      { schema_version: '1.0', import_mode: 'FULL_REPLACEMENT' },
+    );
+    const revMismatchRes = await stageElig(
+      coord,
+      roleId,
+      { originalFilename: 'rev-mismatch.xlsx', sourceRevision: 'AU-REV-MM', importMode: 'INCREMENTAL' },
+      wbFullBuf,
+    );
+    expect(revMismatchRes.statusCode).toBe(409);
+    expect(revMismatchRes.json<{ code: string }>().code).toBe('IMPORT_MODE_MISMATCH');
+
+    // Zero runs or queue jobs were created by any rejected upload above
+    const afterRejected = await countRows();
+    expect(afterRejected).toEqual(before);
+
+    // Valid workbook omitting import_mode when request also omits it still defaults cleanly to FULL_REPLACEMENT
+    const noModeBuf = buildSparseXlsx([
+      ['Roll Number', 'Eligibility Verdict'],
+      [members.AU01!.roll, 'INELIGIBLE'],
+    ]);
+    const defaultModeRes = await stageElig(
+      coord,
+      roleId,
+      { originalFilename: 'default-mode.xlsx', sourceRevision: 'AU-DEFAULT-MODE' },
+      noModeBuf,
+    );
+    expect(defaultModeRes.statusCode).toBe(200);
+    const defaultPreview = defaultModeRes.json<EligibilityRunPreviewView>();
+    expect(defaultPreview.run.importMode).toBe('FULL_REPLACEMENT');
+    expect(defaultPreview.entries.find((e) => e.normalizedRollNumber === members.AU01!.roll)?.verdict).toBe('INELIGIBLE');
+    expect((await countRows()).jobs).toBe(before.jobs);
+  });
+
+  it('A02 (Step 2 regressions): blocks partial/missing provenance against Task 4.3 writebacks and revalidates freshness transactionally at confirm', async () => {
+    // Dedicated season with ZERO prior confirmed bulk batches (exact [PROBE B2_A02] precondition)
+    const [isoSeason] = await migDb.db.insert(placementSeasons).values({
+      code: '2026-27-A02S2', name: 'Step 2 A02 Isolated Season', status: 'OPEN',
+      startsAt: new Date('2026-07-01T00:00:00Z'), endsAt: new Date('2027-06-30T23:59:59Z'),
+    }).returning();
+    const [stu] = await migDb.db.insert(users).values({
+      canonicalCode: 'USR-A02S2-01', fullName: 'A02 Step2 Student', institutionalEmail: 'a02s2-01@demo.invalid', isSyntheticDemo: true, status: 'ACTIVE',
+    }).returning();
+    await migDb.db.insert(userRoleAssignments).values({
+      userId: stu!.id, role: 'STUDENT', seasonId: isoSeason!.id, canCreateDrives: false, grantedByUserId: adminUserId,
+    });
+    const [mem] = await migDb.db.insert(seasonMemberships).values({
+      seasonId: isoSeason!.id, userId: stu!.id, rollNumber: '26A02S201', programmeType: 'B_TECH', programmeBranch: 'CSE',
+      registrationStatus: 'VERIFIED_ACTIVE', registeredAt: new Date(),
+    }).returning();
+    await migDb.db.insert(studentProfiles).values({
+      seasonMembershipId: mem!.id, tenthScore: '88.00', tenthScoreScale: 'PERCENTAGE',
+      registerRevision: 4, lastSyncedAt: null,
+    });
+
+    const student = await loginAs('USR-A02S2-01', 'STUDENT');
+    const admin = await loginAs('USR-ADM01', 'ADMIN');
+    const jobsBefore = await migDb.db.execute<{ id: string }>(sql`SELECT id::text AS id FROM "pgboss"."job"`);
+    const jobIdsBefore = new Set(jobsBefore.rows.map((r) => r.id));
+
+    // Task 4.3 individual correction -> approve -> acknowledgeWriteback (advances rev 4->5, sets lastSyncedAt=T_wb, score=95.00%)
+    const subRes = await app.inject({
+      method: 'POST',
+      url: `/api/records/seasons/${isoSeason!.id}/corrections`,
+      headers: { cookie: student.cookie, [CSRF_HEADER_NAME]: student.csrf, origin: WEB_ORIGIN },
+      payload: {
+        fieldName: 'tenth_score', scoreScale: 'PERCENTAGE', proposedValue: '95.00',
+        reason: 'Board re-evaluation updated verified 10th percentage.',
+        evidenceRef: 'CBSE Re-eval Ref #A02-S2', idempotencyKey: 'a02s2-corr-00001',
+      },
+    });
+    expect(subRes.statusCode).toBe(200);
+    const corrId = subRes.json<{ item: { id: string; version: number } }>().item.id;
+
+    const decRes = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${corrId}/decision`,
+      headers: { cookie: admin.cookie, [CSRF_HEADER_NAME]: admin.csrf, origin: WEB_ORIGIN },
+      payload: {
+        decision: 'APPROVE', reviewReason: 'Verified against official board certificate.',
+        expectedVersion: 1, expectedRegisterRevision: 4, expectedLiveScoreScale: 'PERCENTAGE',
+      },
+    });
+    expect(decRes.statusCode).toBe(200);
+    const wbKey = decRes.json<{ writebackIdempotencyKey: string }>().writebackIdempotencyKey;
+
+    const ackRes = await app.inject({
+      method: 'POST',
+      url: `/api/records/review/corrections/${corrId}/acknowledge`,
+      headers: { cookie: admin.cookie, [CSRF_HEADER_NAME]: admin.csrf, origin: WEB_ORIGIN },
+      payload: { writebackIdempotencyKey: wbKey, ackId: 'ACK-A02S2-REV5', acknowledgedRegisterRev: 5, expectedVersion: 2 },
+    });
+    expect(ackRes.statusCode).toBe(200);
+
+    const [profAfterWb] = await migDb.db.select().from(studentProfiles).where(eq(studentProfiles.seasonMembershipId, mem!.id));
+    const tWbMs = profAfterWb!.lastSyncedAt!.getTime();
+    expect(Number(profAfterWb!.tenthScore).toFixed(2)).toBe('95.00');
+    expect(profAfterWb!.registerRevision).toBe(5);
+
+    const confirmIsoRs = (preview: RegisterSyncPreviewView, extra: Record<string, unknown> = {}) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/admin/register-sync/batches/${preview.batch.id}/confirm`,
+        headers: { cookie: admin.cookie, [CSRF_HEADER_NAME]: admin.csrf, origin: WEB_ORIGIN },
+        payload: {
+          seasonId: isoSeason!.id,
+          expectedBaseRevision: preview.batch.expectedBaseRevision,
+          previewToken: preview.batch.previewToken,
+          fileSha256: preview.batch.fileSha256,
+          confirmReviewed: true,
+          ...extra,
+        },
+      });
+
+    const olderBuf = buildSparseXlsx([
+      ['Roll Number', '10th Score', '10th Score Scale'],
+      ['26A02S201', '80.00', 'PERCENTAGE'],
+    ]);
+
+    // 1. Original [PROBE B2_A02]: explicit preparedAtUtc 1h older than T_wb + omitted academicRegisterRev
+    const sPartialRes = await stageRs(admin, {
+      seasonId: isoSeason!.id, originalFilename: 'a02s2-partial.xlsx', sourceRevision: 'A02S2-PARTIAL',
+      preparedAtUtc: new Date(tWbMs - 3_600_000).toISOString(),
+    }, olderBuf);
+    expect(sPartialRes.statusCode).toBe(200);
+    const sPartial = sPartialRes.json<RegisterSyncPreviewView>();
+    expect(sPartial.batch.staleWarning).toBe(true);
+    expect(sPartial.batch.externalSourceRegressed).toBe(true);
+    expect(sPartial.batch.staleReasons.some((r) => r.includes('older than the latest verified academic update'))).toBe(true);
+    expect(sPartial.batch.staleReasons.some((r) => r.includes('No academic register revision was provided'))).toBe(true);
+    const cPartialDenied = await confirmIsoRs(sPartial);
+    expect(cPartialDenied.statusCode).toBe(409);
+    expect(cPartialDenied.json<{ code: string }>().code).toBe('STALE_SOURCE_ACK_REQUIRED');
+
+    // 2. Even with a NEWER explicit preparedAtUtc, omitting academicRegisterRev on a verified student requires override
+    const sNoRev = (await stageRs(admin, {
+      seasonId: isoSeason!.id, originalFilename: 'a02s2-norev.xlsx', sourceRevision: 'A02S2-NOREV',
+      preparedAtUtc: new Date(tWbMs + 3_600_000).toISOString(),
+    }, olderBuf)).json<RegisterSyncPreviewView>();
+    expect(sNoRev.batch.staleWarning).toBe(true);
+    expect((await confirmIsoRs(sNoRev)).statusCode).toBe(409);
+
+    // 3. Even with valid academicRegisterRev = 5, omitting preparedAtUtc on a synced student requires override & stores asOfUtc=null
+    const sNoTs = (await stageRs(admin, {
+      seasonId: isoSeason!.id, originalFilename: 'a02s2-nots.xlsx', sourceRevision: 'A02S2-NOTS',
+      academicRegisterRev: 5,
+    }, olderBuf)).json<RegisterSyncPreviewView>();
+    expect(sNoTs.batch.asOfUtc).toBeNull();
+    expect(sNoTs.batch.staleWarning).toBe(true);
+    expect((await confirmIsoRs(sNoTs)).statusCode).toBe(409);
+
+    // 4. Invalid workbook _REGISTER_META prepared_at_utc fails closed 422 INVALID_PREPARED_AT_UTC (never falls back to clock_timestamp())
+    const buildRsBadMeta = () => {
+      const s1 =
+        `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>Roll Number</t></is></c><c r="B1" t="inlineStr"><is><t>10th Score</t></is></c><c r="C1" t="inlineStr"><is><t>10th Score Scale</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>26A02S201</t></is></c><c r="B2" t="inlineStr"><is><t>80.00</t></is></c><c r="C2" t="inlineStr"><is><t>PERCENTAGE</t></is></c></row>` +
+        `</sheetData></worksheet>`;
+      const s2 =
+        `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>key</t></is></c><c r="B1" t="inlineStr"><is><t>value</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>schema_version</t></is></c><c r="B2" t="inlineStr"><is><t>1.0</t></is></c></row>` +
+        `<row r="3"><c r="A3" t="inlineStr"><is><t>prepared_at_utc</t></is></c><c r="B3" t="inlineStr"><is><t>not-a-valid-date</t></is></c></row>` +
+        `</sheetData></worksheet>`;
+      const files = [
+        { name: '[Content_Types].xml', content: Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`) },
+        { name: '_rels/.rels', content: Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`) },
+        { name: 'xl/workbook.xml', content: Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="ACADEMIC_REGISTER" sheetId="1" r:id="rId1"/><sheet name="_REGISTER_META" sheetId="2" r:id="rId2"/></sheets></workbook>`) },
+        { name: 'xl/_rels/workbook.xml.rels', content: Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`) },
+        { name: 'xl/worksheets/sheet1.xml', content: Buffer.from(s1) },
+        { name: 'xl/worksheets/sheet2.xml', content: Buffer.from(s2) },
+      ];
+      const lp: Buffer[] = []; const cp: Buffer[] = []; let off = 0;
+      for (const f of files) {
+        const nb = Buffer.from(f.name, 'utf8'); const comp = zlib.deflateRawSync(f.content); const crc = crc32(f.content);
+        const l = Buffer.alloc(30); l.writeUInt32LE(0x04034b50, 0); l.writeUInt16LE(20, 4); l.writeUInt16LE(8, 8); l.writeUInt32LE(crc, 14); l.writeUInt32LE(comp.length, 18); l.writeUInt32LE(f.content.length, 22); l.writeUInt16LE(nb.length, 26);
+        const d = Buffer.alloc(46); d.writeUInt32LE(0x02014b50, 0); d.writeUInt16LE(20, 4); d.writeUInt16LE(20, 6); d.writeUInt16LE(8, 10); d.writeUInt32LE(crc, 16); d.writeUInt32LE(comp.length, 20); d.writeUInt32LE(f.content.length, 24); d.writeUInt16LE(nb.length, 28); d.writeUInt32LE(off, 42);
+        lp.push(l, nb, comp); cp.push(d, nb); off += l.length + nb.length + comp.length;
+      }
+      const cb = Buffer.concat(cp); const e = Buffer.alloc(22);
+      e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(files.length, 8); e.writeUInt16LE(files.length, 10); e.writeUInt32LE(cb.length, 12); e.writeUInt32LE(off, 16);
+      return Buffer.concat([...lp, cb, e]);
+    };
+    const badDateRes = await stageRs(admin, {
+      seasonId: isoSeason!.id, originalFilename: 'a02s2-baddate.xlsx', sourceRevision: 'A02S2-BADDATE',
+      academicRegisterRev: 5,
+    }, buildRsBadMeta());
+    expect(badDateRes.statusCode).toBe(422);
+    expect(badDateRes.json<{ code: string }>().code).toBe('INVALID_PREPARED_AT_UTC');
+
+    // 5. Transactional confirm-time revalidation: even if persisted stage-time booleans are cleared, confirmBatch still recomputes & rejects 409!
+    await migDb.db
+      .update(registerSyncBatches)
+      .set({ staleWarning: false, externalSourceRegressed: false, staleReasons: [] })
+      .where(eq(registerSyncBatches.id, sPartial.batch.id));
+    const refreshedPreview = (await app.inject({
+      method: 'GET',
+      url: `/api/admin/register-sync/batches/${sPartial.batch.id}/preview`,
+      headers: { cookie: admin.cookie },
+    })).json<RegisterSyncPreviewView>();
+    expect(refreshedPreview.batch.staleWarning).toBe(true);
+    expect(refreshedPreview.batch.externalSourceRegressed).toBe(true);
+    const revalDenied = await confirmIsoRs(sPartial);
+    expect(revalDenied.statusCode).toBe(409);
+    expect(revalDenied.json<{ code: string }>().code).toBe('STALE_SOURCE_ACK_REQUIRED');
+
+    // Verify ZERO silent overwrite happened across all denied attempts!
+    const [profStill95] = await migDb.db.select().from(studentProfiles).where(eq(studentProfiles.seasonMembershipId, mem!.id));
+    expect(Number(profStill95!.tenthScore).toFixed(2)).toBe('95.00');
+    expect(profStill95!.registerRevision).toBe(5);
+
+    // 6. Explicit reasoned stale-source override succeeds and records full override provenance
+    const overrideOk = await confirmIsoRs(sPartial, {
+      allowStaleOverride: true,
+      staleOverrideReason: 'Manually reconciled older ERP snapshot approved by exam cell.',
+    });
+    expect(overrideOk.statusCode).toBe(200);
+    const applied = overrideOk.json<{ batch: RegisterSyncPreviewView['batch'] }>().batch;
+    expect(applied.staleOverrideApplied).toBe(true);
+    expect(applied.externalSourceRegressed).toBe(true);
+    expect(applied.staleOverrideReason).toContain('exam cell');
+    const [profAfterOverride] = await migDb.db.select().from(studentProfiles).where(eq(studentProfiles.seasonMembershipId, mem!.id));
+    expect(Number(profAfterOverride!.tenthScore).toFixed(2)).toBe('80.00');
+    expect(profAfterOverride!.registerRevision).toBe(6);
+
+    const jobsAfter = await migDb.db.execute<{ id: string }>(sql`SELECT id::text AS id FROM "pgboss"."job"`);
+    expect(jobsAfter.rows.filter((r) => !jobIdsBefore.has(r.id))).toHaveLength(0);
+  });
+
+  it('A03 (Step 2 regressions): never clears offer/academic holds using server-defaulted clock_timestamp(), aligns preview text, and blocks concurrent offer drift', async () => {
+    const coord = await loginAs('USR-AU52-C1', 'COORDINATOR');
+    const admin = await loginAs('USR-ADM01', 'ADMIN');
+
+    // Dedicated role & student with registerRevision = 0, lastSyncedAt = null, active verified_offers row + hold
+    const [role3] = await migDb.db.insert(driveRoles).values({
+      driveId, seasonId, roleCode: 'ROLE-AU52-A03S2', title: 'Platform Eng', description: 'A03 Step2 role',
+      locations: ['Delhi'], publishedAt: new Date(), jobType: 'FTE',
+      ctcDisclosureStatus: 'DISCLOSED', annualCtcInr: '1500000.00', status: 'PUBLISHED_OPEN',
+      cutoffAt: new Date(Date.now() + 86_400_000 * 10),
+    }).returning();
+    const [u0] = await migDb.db.insert(users).values({
+      canonicalCode: 'USR-A03S2-01', fullName: 'A03 ZeroRev Student', institutionalEmail: 'a03s2-01@demo.invalid', isSyntheticDemo: true, status: 'ACTIVE',
+    }).returning();
+    const [m0] = await migDb.db.insert(seasonMemberships).values({
+      seasonId, userId: u0!.id, rollNumber: '26A03S201', programmeType: 'B_TECH', programmeBranch: 'ECE',
+      registrationStatus: 'VERIFIED_ACTIVE', registeredAt: new Date(),
+    }).returning();
+    await migDb.db.insert(studentProfiles).values({
+      seasonMembershipId: m0!.id, registerRevision: 0, lastSyncedAt: null,
+    });
+    const jobsBefore = await migDb.db.execute<{ id: string }>(sql`SELECT id::text AS id FROM "pgboss"."job"`);
+    const jobIdsBefore = new Set(jobsBefore.rows.map((r) => r.id));
+
+    // Approve initial rev 1 including 26A03S201 (explicit timestamp)
+    const rev1Buf = buildSparseXlsx([
+      ['Roll Number', 'Eligibility Verdict'],
+      ['26A03S201', 'ELIGIBLE'],
+    ]);
+    const st1 = (await stageElig(coord, role3!.id, {
+      originalFilename: 'a03s2-r1.xlsx', sourceRevision: 'A03S2-R1', importMode: 'FULL_REPLACEMENT',
+      preparedAtUtc: '2026-12-20T10:00:00.000Z',
+    }, rev1Buf)).json<EligibilityRunPreviewView>();
+    expect((await confirmElig(coord, role3!.id, st1)).statusCode).toBe(200);
+
+    // Add newer verified offer and active OFFER_CHANGE review hold on registerRevision=0 student
+    const tOffer = new Date(Date.now() - 10_000);
+    await migDb.db.insert(verifiedOffers).values({
+      seasonId, driveId, driveRoleId: role3!.id, seasonMembershipId: m0!.id,
+      offerCode: 'OFF-A03S2-01', companyName: 'AuditCo',
+      jobType: 'FTE', annualCtcInr: '1500000.00',
+      evidenceRef: 'Signed Offer #A03S2',
+      writebackIdempotencyKey: 'WBK-A03S2-01',
+      verifiedByUserId: adminUserId, verifiedAt: tOffer, updatedAt: tOffer,
+    });
+    await migDb.db.update(rosterEntries).set({
+      staleSyncPending: true,
+      staleReasonTypes: ['OFFER_CHANGE'],
+      flagReason: 'Verified offer OFF-A03S2-01 requires revalidation',
+    }).where(and(eq(rosterEntries.driveRoleId, role3!.id), eq(rosterEntries.seasonMembershipId, m0!.id)));
+
+    // 1. Original [PROBE B3_A03]: omit preparedAtUtc AND academicRegisterRev -> hold MUST stay true & preview MUST match!
+    const unprov = (await stageElig(coord, role3!.id, {
+      originalFilename: 'a03s2-unprov.xlsx', sourceRevision: 'A03S2-UNPROV', importMode: 'INCREMENTAL',
+    }, rev1Buf)).json<EligibilityRunPreviewView>();
+    expect(unprov.run.status).toBe('STAGED_PREVIEW');
+    expect(unprov.run.staleWarning).toBe(true);
+    expect(unprov.run.staleReasons.some((r) => r.includes('will stay active after approval'))).toBe(true);
+    expect(unprov.run.staleReasons.some((r) => r.includes('server upload time cannot prove freshness'))).toBe(true);
+    expect((await confirmElig(coord, role3!.id, unprov, {
+      allowStaleOverride: true,
+      staleOverrideReason: 'Unprovenanced re-upload must preserve the active offer review hold.',
+    })).statusCode).toBe(200);
+
+    const [afterUnprov] = await migDb.db.select().from(rosterEntries)
+      .where(and(eq(rosterEntries.driveRoleId, role3!.id), eq(rosterEntries.seasonMembershipId, m0!.id)));
+    expect(afterUnprov!.status).toBe('ELIGIBLE_APPROVED');
+    expect(afterUnprov!.staleSyncPending).toBe(true);
+    expect(afterUnprov!.staleReasonTypes).toContain('OFFER_CHANGE');
+    const evsUnprov = await migDb.db.select().from(eligibilityReviewEvents)
+      .where(and(eq(eligibilityReviewEvents.driveRoleId, role3!.id), eq(eligibilityReviewEvents.seasonMembershipId, m0!.id)));
+    expect(evsUnprov.some((e) => e.action === 'HOLD_PRESERVED_UNVERIFIED_SOURCE' && e.reason.includes('no explicit preparation timestamp'))).toBe(true);
+
+    // 2. Explicit preparedAtUtc EQUAL to offer.updatedAt (not strictly newer) -> hold MUST stay true!
+    const eqTs = (await stageElig(coord, role3!.id, {
+      originalFilename: 'a03s2-eqts.xlsx', sourceRevision: 'A03S2-EQTS', importMode: 'INCREMENTAL',
+      preparedAtUtc: tOffer.toISOString(),
+    }, rev1Buf)).json<EligibilityRunPreviewView>();
+    expect(eqTs.run.staleReasons.some((r) => r.includes('will stay active after approval'))).toBe(true);
+    expect((await confirmElig(coord, role3!.id, eqTs, {
+      allowStaleOverride: true,
+      staleOverrideReason: 'Equal timestamp must not clear an unresolved offer hold.',
+    })).statusCode).toBe(200);
+    const [afterEqTs] = await migDb.db.select().from(rosterEntries)
+      .where(and(eq(rosterEntries.driveRoleId, role3!.id), eq(rosterEntries.seasonMembershipId, m0!.id)));
+    expect(afterEqTs!.staleSyncPending).toBe(true);
+
+    // 3. Invalid _HANDOFF_META prepared_at_utc fails closed (422 INVALID_PREPARED_AT_UTC)
+    const badMetaBuf = buildSparseXlsx(
+      [['Roll Number', 'Eligibility Verdict'], ['26A03S201', 'ELIGIBLE']],
+      { schema_version: '1.0', prepared_at_utc: 'not-a-timestamp' },
+    );
+    const badMetaRes = await stageElig(coord, role3!.id, {
+      originalFilename: 'a03s2-badmeta.xlsx', sourceRevision: 'A03S2-BADMETA', importMode: 'INCREMENTAL',
+    }, badMetaBuf);
+    expect(badMetaRes.statusCode).toBe(422);
+    expect(badMetaRes.json<{ code: string }>().code).toBe('INVALID_PREPARED_AT_UTC');
+
+    // 4. Post-stage offer drift blocks confirmRun with 409 STALE_OFFER_DRIFT even with allowStaleOverride=true!
+    const freshDrift = (await stageElig(coord, role3!.id, {
+      originalFilename: 'a03s2-drift.xlsx', sourceRevision: 'A03S2-DRIFT', importMode: 'INCREMENTAL',
+      preparedAtUtc: new Date(tOffer.getTime() + 120_000).toISOString(),
+    }, rev1Buf)).json<EligibilityRunPreviewView>();
+    expect(freshDrift.run.staleReasons.some((r) => r.includes('will be cleared and audited'))).toBe(true);
+    const tOffer2 = new Date(tOffer.getTime() + 60_000);
+    await migDb.db.update(verifiedOffers).set({ updatedAt: tOffer2, version: 2 })
+      .where(eq(verifiedOffers.offerCode, 'OFF-A03S2-01'));
+    const driftConfirm = await confirmElig(coord, role3!.id, freshDrift, {
+      allowStaleOverride: true,
+      staleOverrideReason: 'Attempting confirm after post-stage offer modification.',
+    });
+    expect(driftConfirm.statusCode).toBe(409);
+    expect(driftConfirm.json<{ code: string }>().code).toBe('STALE_OFFER_DRIFT');
+
+    // 5. Authorized revalidation with explicit preparedAtUtc strictly newer than tOffer2 clears hold & audits!
+    const freshOk = (await stageElig(coord, role3!.id, {
+      originalFilename: 'a03s2-fresh.xlsx', sourceRevision: 'A03S2-FRESH', importMode: 'INCREMENTAL',
+      preparedAtUtc: new Date(tOffer2.getTime() + 120_000).toISOString(),
+    }, rev1Buf)).json<EligibilityRunPreviewView>();
+    expect(freshOk.run.status).toBe('STAGED_PREVIEW');
+    expect(freshOk.run.staleReasons.some((r) => r.includes('will be cleared and audited'))).toBe(true);
+    expect((await confirmElig(coord, role3!.id, freshOk, {
+      allowStaleOverride: true,
+      staleOverrideReason: 'Revalidated eligibility roster after reviewing verified offer OFF-A03S2-01.',
+    })).statusCode).toBe(200);
+
+    const [afterFresh] = await migDb.db.select().from(rosterEntries)
+      .where(and(eq(rosterEntries.driveRoleId, role3!.id), eq(rosterEntries.seasonMembershipId, m0!.id)));
+    expect(afterFresh!.staleSyncPending).toBe(false);
+    const evsFresh = await migDb.db.select().from(eligibilityReviewEvents)
+      .where(and(eq(eligibilityReviewEvents.driveRoleId, role3!.id), eq(eligibilityReviewEvents.seasonMembershipId, m0!.id)));
+    expect(evsFresh.some((e) => e.action === 'STALE_HOLD_CLEARED_BY_REVALIDATED_IMPORT')).toBe(true);
+
+    // 6. Open correction request blocks clearing an unresolved hold even with explicit future preparedAtUtc
+    await migDb.db.update(rosterEntries).set({ staleSyncPending: true, staleReasonTypes: ['PENDING_CORRECTION'] })
+      .where(and(eq(rosterEntries.driveRoleId, role3!.id), eq(rosterEntries.seasonMembershipId, m0!.id)));
+    await migDb.db.insert(academicCorrectionRequests).values({
+      seasonId, seasonMembershipId: m0!.id, requestedByUserId: u0!.id,
+      fieldName: 'has_active_backlog', proposedValue: 'true', reason: 'Pending correction during revalidation test.',
+      sourceRegisterRevision: 0, status: 'SUBMITTED',
+    });
+    const openCorrRun = (await stageElig(coord, role3!.id, {
+      originalFilename: 'a03s2-opencorr.xlsx', sourceRevision: 'A03S2-OPENCORR', importMode: 'INCREMENTAL',
+      preparedAtUtc: new Date(Date.now() + 300_000).toISOString(),
+      academicRegisterRev: 5,
+    }, rev1Buf)).json<EligibilityRunPreviewView>();
+    expect(openCorrRun.run.staleReasons.some((r) => r.includes('will stay active after approval'))).toBe(true);
+    expect((await confirmElig(coord, role3!.id, openCorrRun, {
+      allowStaleOverride: true,
+      staleOverrideReason: 'Confirming while open correction remains unresolved; hold must persist.',
+    })).statusCode).toBe(200);
+    const [afterOpenCorr] = await migDb.db.select().from(rosterEntries)
+      .where(and(eq(rosterEntries.driveRoleId, role3!.id), eq(rosterEntries.seasonMembershipId, m0!.id)));
+    expect(afterOpenCorr!.staleSyncPending).toBe(true);
+
+    // Zero unsolicited notifications / jobs
+    const jobsAfter = await migDb.db.execute<{ id: string }>(sql`SELECT id::text AS id FROM "pgboss"."job"`);
+    expect(jobsAfter.rows.filter((r) => !jobIdsBefore.has(r.id))).toHaveLength(0);
+    void admin;
+  });
 });

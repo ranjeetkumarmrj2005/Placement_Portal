@@ -300,6 +300,119 @@ function formatBoolDisplay(val: boolean | null): string {
   return val ? 'Yes' : 'No';
 }
 
+function parseExplicitPreparedAt(raw: string | null | undefined): Date | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new AccessError(
+      HttpStatus.UNPROCESSABLE_ENTITY,
+      'INVALID_PREPARED_AT_UTC',
+      `Invalid prepared_at_utc timestamp "${trimmed}". Supply a valid ISO-8601 UTC datetime or leave it blank.`,
+    );
+  }
+  return parsed;
+}
+
+interface FreshnessTarget {
+  registerRevision: number;
+  lastSyncedAt: Date | null;
+}
+
+/**
+ * Shared academic source freshness check (A02) executed identically during staging,
+ * preview refresh, and locked transactional confirmation.
+ * Compares explicit source timestamps against BOTH the latest confirmed bulk sync
+ * AND each targeted changed student's authoritative `last_synced_at`, and flags
+ * missing provenance whenever overwriting previously verified/synced records.
+ */
+function evaluateRegisterSyncFreshness(params: {
+  explicitAsOf: Date | null;
+  effectiveAcademicRev: number | null;
+  latestConfirmedAsOf: Date | null;
+  maxLiveRegRev: number;
+  changedTargets: FreshnessTarget[];
+}): {
+  staleWarning: boolean;
+  externalSourceRegressed: boolean;
+  staleReasons: string[];
+} {
+  const staleReasons: string[] = [];
+  let externalSourceRegressed = false;
+
+  if (
+    params.explicitAsOf &&
+    params.latestConfirmedAsOf &&
+    params.explicitAsOf.getTime() < params.latestConfirmedAsOf.getTime()
+  ) {
+    externalSourceRegressed = true;
+    staleReasons.push(
+      `Uploaded preparation timestamp (${params.explicitAsOf.toISOString()}) is older than the last applied register sync (${params.latestConfirmedAsOf.toISOString()}).`,
+    );
+  }
+
+  if (params.explicitAsOf) {
+    const perStudentNewerSyncCount = params.changedTargets.filter(
+      (t) =>
+        t.lastSyncedAt !== null &&
+        params.explicitAsOf!.getTime() < t.lastSyncedAt.getTime(),
+    ).length;
+    if (perStudentNewerSyncCount > 0) {
+      externalSourceRegressed = true;
+      staleReasons.push(
+        `Uploaded preparation timestamp (${params.explicitAsOf.toISOString()}) is older than the latest verified academic update of ${perStudentNewerSyncCount} targeted ${perStudentNewerSyncCount === 1 ? 'student' : 'students'}.`,
+      );
+    }
+  }
+
+  if (params.effectiveAcademicRev !== null && params.effectiveAcademicRev < params.maxLiveRegRev) {
+    externalSourceRegressed = true;
+    staleReasons.push(
+      `Declared academic register revision (${params.effectiveAcademicRev}) is older than the current highest verified student record revision (${params.maxLiveRegRev}).`,
+    );
+  }
+
+  if (params.effectiveAcademicRev !== null) {
+    const perStudentRegressedCount = params.changedTargets.filter(
+      (t) => t.registerRevision > params.effectiveAcademicRev!,
+    ).length;
+    if (perStudentRegressedCount > 0) {
+      externalSourceRegressed = true;
+      staleReasons.push(
+        `Declared academic register revision (${params.effectiveAcademicRev}) is older than the current verified revision of ${perStudentRegressedCount} targeted ${perStudentRegressedCount === 1 ? 'student' : 'students'}.`,
+      );
+    }
+  }
+
+  const missingRevOnVerifiedCount =
+    params.effectiveAcademicRev === null
+      ? params.changedTargets.filter(
+          (t) => t.registerRevision > 0 || t.lastSyncedAt !== null,
+        ).length
+      : 0;
+  if (missingRevOnVerifiedCount > 0) {
+    staleReasons.push(
+      `No academic register revision was provided for ${missingRevOnVerifiedCount} ${missingRevOnVerifiedCount === 1 ? 'row' : 'rows'} updating previously verified student records. Verify source freshness before applying.`,
+    );
+  }
+
+  const missingTimestampOnSyncedCount =
+    params.explicitAsOf === null
+      ? params.changedTargets.filter((t) => t.lastSyncedAt !== null).length
+      : 0;
+  if (missingTimestampOnSyncedCount > 0) {
+    staleReasons.push(
+      `No external preparation timestamp was provided for ${missingTimestampOnSyncedCount} ${missingTimestampOnSyncedCount === 1 ? 'row' : 'rows'} updating previously synced student records. Verify source freshness before applying.`,
+    );
+  }
+
+  return {
+    staleWarning: staleReasons.length > 0,
+    externalSourceRegressed,
+    staleReasons,
+  };
+}
+
 interface ProposedAcademicValues {
   programmeBranch?: string;
   semesterNumber?: number;
@@ -693,12 +806,9 @@ export class RegisterSyncService {
         }
 
         const now = await this.getDbClock(tx);
-        let asOf = now;
-        const asOfCandidate = meta.preparedAtUtc || wbMeta.prepared_at_utc;
-        if (asOfCandidate) {
-          const d = new Date(asOfCandidate);
-          if (!Number.isNaN(d.getTime())) asOf = d;
-        }
+        const explicitAsOf = parseExplicitPreparedAt(
+          meta.preparedAtUtc || wbMeta.prepared_at_utc,
+        );
         const effectiveAcademicRev =
           meta.academicRegisterRev ??
           (wbMeta.academic_register_rev && INT_RE.test(wbMeta.academic_register_rev)
@@ -791,9 +901,10 @@ export class RegisterSyncService {
               and(
                 eq(registerSyncBatches.seasonId, season.id),
                 eq(registerSyncBatches.status, 'CONFIRMED'),
+                sql`${registerSyncBatches.asOf} IS NOT NULL`,
               ),
             )
-            .orderBy(desc(registerSyncBatches.confirmedAt))
+            .orderBy(desc(registerSyncBatches.asOf))
             .limit(1),
         ]);
 
@@ -1601,48 +1712,24 @@ export class RegisterSyncService {
           }
         }
 
-        const staleReasons: string[] = [];
-        let externalSourceRegressed = false;
-        const latestConfirmed = latestConfirmedBatches[0];
-        if (latestConfirmed?.asOf && asOf.getTime() < latestConfirmed.asOf.getTime()) {
-          externalSourceRegressed = true;
-          staleReasons.push(
-            `Uploaded preparation timestamp (${asOf.toISOString()}) is older than the last applied register sync (${latestConfirmed.asOf.toISOString()}).`,
-          );
+        const memberByIdForFreshness = new Map(seasonMembers.map((m) => [m.id, m]));
+        const changedTargets: FreshnessTarget[] = [];
+        for (const e of stagedEntries) {
+          if (!e.hasChanges || !e.seasonMembershipId) continue;
+          const mem = memberByIdForFreshness.get(e.seasonMembershipId);
+          changedTargets.push({
+            registerRevision: mem?.profile?.registerRevision ?? 0,
+            lastSyncedAt: mem?.profile?.lastSyncedAt ?? null,
+          });
         }
-        if (effectiveAcademicRev !== null && effectiveAcademicRev < maxLiveRegRev) {
-          externalSourceRegressed = true;
-          staleReasons.push(
-            `Declared academic register revision (${effectiveAcademicRev}) is older than the current highest verified student record revision (${maxLiveRegRev}).`,
-          );
-        }
-        // Per-student external regression check for lower-revision targeted students (A02)
-        let perStudentRegressedCount = 0;
-        if (effectiveAcademicRev !== null) {
-          for (const e of stagedEntries) {
-            if (e.hasChanges && (e.expectedStudentRegisterRev ?? 0) > effectiveAcademicRev) {
-              perStudentRegressedCount += 1;
-            }
-          }
-          if (perStudentRegressedCount > 0) {
-            externalSourceRegressed = true;
-            staleReasons.push(
-              `Declared academic register revision (${effectiveAcademicRev}) is older than the current verified revision of ${perStudentRegressedCount} targeted ${perStudentRegressedCount === 1 ? 'student' : 'students'}.`,
-            );
-          }
-        }
-        // Flag missing external provenance when overwriting previously synced student records
-        if (!asOfCandidate && effectiveAcademicRev === null) {
-          const overwritingSynced = stagedEntries.some(
-            (e) => e.hasChanges && (e.expectedStudentRegisterRev ?? 0) > 0,
-          );
-          if (overwritingSynced) {
-            staleReasons.push(
-              'No external preparation timestamp or register revision was provided for rows updating previously verified records. Verify source freshness before applying.',
-            );
-          }
-        }
-        const staleWarning = staleReasons.length > 0;
+        const { staleWarning, externalSourceRegressed, staleReasons } =
+          evaluateRegisterSyncFreshness({
+            explicitAsOf,
+            effectiveAcademicRev,
+            latestConfirmedAsOf: latestConfirmedBatches[0]?.asOf ?? null,
+            maxLiveRegRev,
+            changedTargets,
+          });
         if (staleWarning) counts.warningCount += 1;
 
         // A06: Deterministic hash of exact affected (driveRoleId, seasonMembershipId) pairs at stage time
@@ -1677,7 +1764,7 @@ export class RegisterSyncService {
             sourceFilename: safeFilename,
             sourceRevision: meta.sourceRevision,
             academicRegisterRev: effectiveAcademicRev,
-            asOf,
+            asOf: explicitAsOf,
             fileSha256,
             status,
             expectedBaseRevision: maxLiveRegRev,
@@ -1931,12 +2018,14 @@ export class RegisterSyncService {
     );
     const staleRowsSummary: string[] = [];
     let affectedDrivesChanged = false;
+    let previewFreshness: ReturnType<typeof evaluateRegisterSyncFreshness> | null = null;
     if (batch.status === 'STAGED_PREVIEW' && populatedMemberIds.length > 0) {
-      const [liveProfs, liveMems, liveActiveRosters] = await Promise.all([
+      const [liveProfs, liveMems, liveActiveRosters, latestConfRows] = await Promise.all([
         tx
           .select({
             seasonMembershipId: studentProfiles.seasonMembershipId,
             registerRevision: studentProfiles.registerRevision,
+            lastSyncedAt: studentProfiles.lastSyncedAt,
           })
           .from(studentProfiles)
           .where(inArray(studentProfiles.seasonMembershipId, populatedMemberIds)),
@@ -1969,9 +2058,34 @@ export class RegisterSyncService {
                 ),
               )
           : Promise.resolve([]),
+        tx
+          .select({ asOf: registerSyncBatches.asOf })
+          .from(registerSyncBatches)
+          .where(
+            and(
+              eq(registerSyncBatches.seasonId, batch.seasonId),
+              eq(registerSyncBatches.status, 'CONFIRMED'),
+              sql`${registerSyncBatches.asOf} IS NOT NULL`,
+            ),
+          )
+          .orderBy(desc(registerSyncBatches.asOf))
+          .limit(1),
       ]);
       const profByMem = new Map(liveProfs.map((lp) => [lp.seasonMembershipId, lp]));
       const memBranchById = new Map(liveMems.map((lm) => [lm.id, lm.programmeBranch]));
+      previewFreshness = evaluateRegisterSyncFreshness({
+        explicitAsOf: batch.asOf,
+        effectiveAcademicRev: batch.academicRegisterRev,
+        latestConfirmedAsOf: latestConfRows[0]?.asOf ?? null,
+        maxLiveRegRev: currentSeasonMaxRevision,
+        changedTargets: changedMemberIdsForPreview.map((mid) => {
+          const lp = profByMem.get(mid);
+          return {
+            registerRevision: lp?.registerRevision ?? 0,
+            lastSyncedAt: lp?.lastSyncedAt ?? null,
+          };
+        }),
+      });
       for (const r of entryRows) {
         if ((!r.entry.hasPopulatedInputs && !r.entry.hasChanges) || !r.entry.seasonMembershipId) continue;
         const lp = profByMem.get(r.entry.seasonMembershipId);
@@ -2033,8 +2147,25 @@ export class RegisterSyncService {
         ? freshPreviewToken
         : null;
 
+    const effectiveBatchForPreview = previewFreshness
+      ? {
+          ...batch,
+          staleWarning: batch.staleWarning || previewFreshness.staleWarning,
+          externalSourceRegressed:
+            batch.externalSourceRegressed || previewFreshness.externalSourceRegressed,
+          staleReasons: Array.from(
+            new Set([...(batch.staleReasons ?? []), ...previewFreshness.staleReasons]),
+          ),
+        }
+      : batch;
+
     return {
-      batch: this.mapBatchSummary(batch, season?.code ?? '', userById, tokenOut),
+      batch: this.mapBatchSummary(
+        effectiveBatchForPreview,
+        season?.code ?? '',
+        userById,
+        tokenOut,
+      ),
       currentSeasonMaxRevision,
       currentSeasonAcademicChangeSeq,
       isStaleRelativeToLiveRegister,
@@ -2313,6 +2444,46 @@ export class RegisterSyncService {
           .for('update');
         const profileByMemberId = new Map(lockedProfiles.map((p) => [p.seasonMembershipId, p]));
 
+        // A02: Transactional freshness revalidation under lock (never trust stage-time flags alone).
+        const [latestConfForConfirm] = await tx
+          .select({ asOf: registerSyncBatches.asOf })
+          .from(registerSyncBatches)
+          .where(
+            and(
+              eq(registerSyncBatches.seasonId, season.id),
+              eq(registerSyncBatches.status, 'CONFIRMED'),
+              sql`${registerSyncBatches.asOf} IS NOT NULL`,
+            ),
+          )
+          .orderBy(desc(registerSyncBatches.asOf))
+          .limit(1);
+        const liveFreshness = evaluateRegisterSyncFreshness({
+          explicitAsOf: batch.asOf,
+          effectiveAcademicRev: batch.academicRegisterRev,
+          latestConfirmedAsOf: latestConfForConfirm?.asOf ?? null,
+          maxLiveRegRev: liveMaxRegRev,
+          changedTargets: changedMemberIds.map((mid) => {
+            const lp = profileByMemberId.get(mid);
+            return {
+              registerRevision: lp?.registerRevision ?? 0,
+              lastSyncedAt: lp?.lastSyncedAt ?? null,
+            };
+          }),
+        });
+        const effectiveStaleWarning = batch.staleWarning || liveFreshness.staleWarning;
+        const effectiveExternalRegressed =
+          batch.externalSourceRegressed || liveFreshness.externalSourceRegressed;
+        const mergedStaleReasons = Array.from(
+          new Set([...(batch.staleReasons ?? []), ...liveFreshness.staleReasons]),
+        );
+        if ((effectiveStaleWarning || effectiveExternalRegressed) && !input.allowStaleOverride) {
+          throw new AccessError(
+            HttpStatus.CONFLICT,
+            'STALE_SOURCE_ACK_REQUIRED',
+            'This academic extract carries a stale, regressed, or incomplete source-provenance warning under current records. Provide an explicit stale-source override acknowledgement and reason (at least 10 characters) to proceed.',
+          );
+        }
+
         // A05: Verify per-row revision, profile existence & branch on ALL populated rows (including MATCHED_UNCHANGED!)
         for (const e of populatedEntries) {
           const liveProf = profileByMemberId.get(e.seasonMembershipId!);
@@ -2590,7 +2761,7 @@ export class RegisterSyncService {
           affectedRolesCount: appliedRoleIdsSet.size,
         };
         const staleOverrideApplied = Boolean(
-          (batch.staleWarning || batch.externalSourceRegressed) && input.allowStaleOverride,
+          (effectiveStaleWarning || effectiveExternalRegressed) && input.allowStaleOverride,
         );
 
         const [updatedBatchRow] = await tx
@@ -2602,6 +2773,9 @@ export class RegisterSyncService {
             appliedAffectedDriveIds: Array.from(appliedDriveIdsSet),
             appliedAffectedDriveRoleIds: Array.from(appliedRoleIdsSet),
             appliedSummaryCounts: committedCounts as unknown as Record<string, unknown>,
+            staleWarning: effectiveStaleWarning,
+            externalSourceRegressed: effectiveExternalRegressed,
+            staleReasons: mergedStaleReasons,
             staleOverrideApplied,
             staleOverrideReason: staleOverrideApplied ? (input.staleOverrideReason?.trim() ?? null) : null,
             staleOverrideByUserId: staleOverrideApplied ? auth.userId : null,
@@ -2628,7 +2802,7 @@ export class RegisterSyncService {
             affected_roles: appliedRoleIdsSet.size,
             flagged_roster_entries: flaggedRosterEntriesCount,
             stale_override_applied: staleOverrideApplied,
-            external_source_regressed: batch.externalSourceRegressed,
+            external_source_regressed: effectiveExternalRegressed,
             auto_rejections: 0,
             auto_withdrawals: 0,
             auto_emails: 0,
